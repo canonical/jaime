@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Jaime demo: deploy, observe a fault, diagnose, converse, resolve.
-# Run scripts/prestage.sh first, then record either:
-#   ./scripts/demo-byobu.sh                                          (split screen)
-#   asciinema rec demo.cast --idle-time-limit 2 -c ./scripts/demo.sh   (single pane)
+# Run prestage.sh first, then record either:
+#   ./demo-byobu.sh                                            (split screen)
+#   asciinema rec demo.cast --idle-time-limit 2 -c ./demo.sh   (single pane)
 #
 # DEMO_SHOW_STATUS=0 skips the inline `juju status` calls; demo-byobu.sh sets it
 # because the left pane already shows live status.

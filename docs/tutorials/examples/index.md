@@ -10,7 +10,7 @@ subordinate charm (`jaime`) and the Kubernetes standalone charm (`jaime-k8s`).
 ```{toctree}
 :maxdepth: 1
 
-example_postgresql_plugins
+example_postgresql_plugins/index
 example_mysql_cluster_partition
 example_mysql_service_crash
 example_alertmanager_config_error

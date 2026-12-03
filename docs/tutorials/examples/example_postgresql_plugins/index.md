@@ -6,6 +6,19 @@ A single configuration change puts the workload in `blocked`; Jaime opens an
 incident, and `get-suggestion` finds the root cause and the one command that
 fixes it. Nothing is executed automatically - the operator applies the fix.
 
+## Watch the demo
+
+The recording below follows the same incident end to end: the workload becomes
+`blocked`, the incident opens, `get-suggestion` returns the fix, a follow-up
+`ask` question is answered, the fix is applied and the incident closes, and
+`show-usage` reports the model usage. It is a separate run, so the addresses and
+incident id differ from the transcript below.
+
+```{image} demo.gif
+:width: 100%
+:alt: Terminal recording of the Jaime demo - PostgreSQL blocked by an unsatisfied plugin dependency, diagnosed and fixed
+```
+
 ## Scenario
 
 A plugin is enabled without its dependency:
@@ -112,4 +125,4 @@ Machine  State    Address        Inst id        Base          AZ                
 - The diagnosis was cached: asking again did not spend another model call.
 - For follow-up questions on the same incident, use the `ask` action instead of
   re-running `get-suggestion`; see the
-  [actions reference](../../reference/actions.md).
+  [actions reference](../../../reference/actions.md).

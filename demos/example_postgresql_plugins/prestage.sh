@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Off-camera preparation for the Jaime demo (scripts/demo.sh). Safe to re-run.
+# Off-camera preparation for the Jaime demo (demo.sh). Safe to re-run.
 set -euo pipefail
 MODEL=data
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 for tool in juju jq asciinema byobu-tmux; do
   command -v "$tool" >/dev/null || { echo "missing: $tool"; exit 1; }
@@ -27,5 +28,5 @@ if juju show-secret -m "$MODEL" jaime-token >/dev/null 2>&1; then
   echo "secret jaime-token already exists; start from a clean model"; exit 1
 fi
 
-echo "Ready to record:  ./scripts/demo-byobu.sh"
-echo "   (single pane:  asciinema rec demo.cast --idle-time-limit 2 -c ./scripts/demo.sh)"
+echo "Ready to record:  $SCRIPT_DIR/demo-byobu.sh"
+echo "   (single pane:  asciinema rec demo.cast --idle-time-limit 2 -c $SCRIPT_DIR/demo.sh)"
