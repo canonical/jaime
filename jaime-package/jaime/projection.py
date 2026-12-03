@@ -292,11 +292,13 @@ def build_projection(report: str, budget_bytes: int) -> str:
     tier2_indices: list[int] = []
     changed_option_names: set[str] = set()
 
-    # Tier 1 first: always included, each individually capped, never counted
-    # against or truncated by the budget beyond its own cap. De-duplication is
+    # Tier 1 first: always included, each capped only by its own
+    # _TIER_1_SECTION_CAP_BYTES. A Tier 1 section is never dropped and never
+    # truncated to fit the budget, but its bytes are counted in used_bytes
+    # below, so it does reduce the budget left for Tier 2. De-duplication is
     # scoped to these always-included sections, and a line is recorded as seen
-    # only once it survives the cap below. The executive summary is always
-    # first in report order, so by the time "Charm config" (Tier 3) is reached,
+    # only once it survives the cap. The executive summary is always first in
+    # report order, so by the time "Charm config" (Tier 3) is reached,
     # changed_option_names is already populated.
     for i, (heading, body) in enumerate(sections):
         tier = _tier(heading)
