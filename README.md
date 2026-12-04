@@ -12,6 +12,10 @@ It ships in two variants:
 - **Kubernetes standalone** (`charms/k8s/`) - runs as its own pod and monitors
   other applications in the same Juju model
 
+## Live demo
+
+![live demo](./docs/tutorials/examples/example_postgresql_plugins/demo.gif)
+
 ## Quickstart: machine subordinate
 
 The diagnostics plan is generated once, when the principal relation is joined.
