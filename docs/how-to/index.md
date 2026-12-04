@@ -9,6 +9,8 @@ Step-by-step guides for the operations you will commonly carry out with Jaime.
 
 grant_controller_access
 enable_ai_diagnosis
+use_inference_snap
+use_ollama_or_vllm
 ```
 
 ## Monitoring and diagnostics
