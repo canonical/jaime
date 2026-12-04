@@ -253,7 +253,7 @@ uses is the Hugging Face name, `Qwen/Qwen2.5-1.5B-Instruct`, unless you set
 `--max-model-len` is the context size. Unlike Ollama, vLLM rejects a prompt that
 does not fit instead of truncating it, so keep it at 16384 or more.
 
-vLLM loads the full, unquantised weights, about 2 GB per billion parameters,
+vLLM loads the model at full precision, about 2 GB per billion parameters,
 plus memory for the context. The command above fits an 8 GB GPU;
 `--enforce-eager` skips a start-up compilation step that otherwise runs out of
 memory on a card that size. With 24 GB or more, serve a larger model such as
