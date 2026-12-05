@@ -10,6 +10,10 @@ build:
   os: ubuntu-22.04
   tools:
     python: "3.11"
+  # ImageMagick backs sphinx.ext.imgconverter, which converts the animated GIF
+  # in the examples to a still for the PDF build.
+  apt_packages:
+    - imagemagick
   jobs:
     post_checkout:
     - git fetch --unshallow || true
