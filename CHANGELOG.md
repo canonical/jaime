@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Add a how-to for running Jaime end to end against a local model served by an inference snap, Ollama or vLLM
+
 ## [0.1.2] - 2026-11-03
 
 Jaime 0.1.2 adds a conversational flow (`ask` appends a turn, `list-suggestions`

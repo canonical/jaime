@@ -9,6 +9,7 @@ Step-by-step guides for the operations you will commonly carry out with Jaime.
 
 grant_controller_access
 enable_ai_diagnosis
+use_local_model
 ```
 
 ## Monitoring and diagnostics
