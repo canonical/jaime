@@ -2,8 +2,7 @@
 
 ## [Unreleased]
 
-- Add a how-to for running Jaime end to end against a local model served by an inference snap
-- Add a how-to for running Jaime end to end against a local model served by Ollama or vLLM
+- Add a how-to for running Jaime end to end against a local model served by an inference snap, Ollama or vLLM
 
 ## [0.1.2] - 2026-11-03
 

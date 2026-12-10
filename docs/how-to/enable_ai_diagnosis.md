@@ -31,9 +31,8 @@ juju config <application> mode=suggest provider=remote \
 
 `provider-remote-url` is required and `model` has no provider default (for
 Ollama it must be an exact pulled tag). `api-token` is optional: a local server
-that needs no authentication works without one. For a step-by-step setup, see
-[Use a local model with an inference snap](use_inference_snap.md) or
-[Use a local model with Ollama or vLLM](use_ollama_or_vllm.md).
+that needs no authentication works without one. For a step-by-step setup with an
+inference snap, Ollama or vLLM, see [Use a local model](use_local_model.md).
 
 The report is sent as one prompt, and a small model can only read as much as its
 context window holds. If answers ignore the expected format (no command, invented
