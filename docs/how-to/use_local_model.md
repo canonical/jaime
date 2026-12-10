@@ -378,7 +378,7 @@ juju run jaime/0 get-suggestion
 ```
 
 For the incident in
-[PostgreSQL plugin dependency misconfiguration](../tutorials/examples/example_postgresql_plugins.md),
+[PostgreSQL plugin dependency misconfiguration](../tutorials/examples/example_postgresql_plugins/index.md),
 the answers look like this:
 
 `````{tabs}
