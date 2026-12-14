@@ -1,20 +1,30 @@
 # Tasks: Clustered operation for machine charms
 
 ## 1. Agree the design
-- [ ] [project] Review and agree `proposal.md`, `design.md` and
-      `requirements.md` — in particular Decisions 3, 4 and 5, which are new
-      calls this spec makes rather than restating `ARCHITECTURE.md`
-- [ ] [project] Confirm `TASKS.md` 6.1 (prompt budget and compaction) lands
-      first, or at minimum its `build_projection()` primitive, since peer
-      publication depends on it
+- [x] [project] Review and agree `proposal.md`, `design.md` and
+      `requirements.md` — Decisions 3, 4 and 5, plus Decisions 6 and 7 added
+      after the spike
+- [x] [project] Confirm whether `TASKS.md` 6.1 must land first. Decided: it
+      must not — Phase 7 is self-contained and owns its bounded publication
+      payload (Decision 6). Adopting 6.1 later is optional.
+- [x] [test] Verify the subordinate peer relation on a real controller (spike):
+      peers visible, peer unit databags readable, shared application databag,
+      leader election, and a ≥128 KB databag write. Evidence is recorded in
+      `design.md`.
 
 ## 2. Implement: peer relation and publication
 - [ ] [charm] Add a `peers:` relation to `charms/machine/charmcraft.yaml`
-- [ ] [charm] Each unit publishes its own compacted local context (via 6.1's
-      projection) and current incident state to the peer relation databag on
-      every monitoring cycle
-- [ ] [python] Bound the published payload to a fixed size; log and truncate
-      rather than fail if a peer's projection still exceeds it
+- [ ] [python] New `jaime/cluster.py`: build the bounded, unit-specific
+      publication payload (tiering, dedup, capping, redaction) as a versioned
+      JSON structure
+- [ ] [python] Exclude application-level evidence (charm config, available
+      actions, charm links, charm metadata) from the payload
+- [ ] [charm] Each unit publishes its payload and current incident state to its
+      unit databag every monitoring cycle; publish the evidence digest only
+      while an incident is open and only when it changed (hash-gated)
+- [ ] [python] Bound the payload to the fixed budget; truncate deterministically
+      and log rather than fail
+- [ ] [test] Validate the per-relation *total* databag ceiling with 3+ peers
 - [ ] [charm] Same-machine dedup (Decision 5): detect two Jaime units sharing a
       machine and watching the same co-located unit; the lexically lower unit
       name acts, the other stands down and reports this in its unit status,
@@ -60,6 +70,10 @@
       clustered incident fail and name the leader; unaffected for a
       non-clustered incident
 - [ ] [test] No double-counted usage across a leader change or across peers
+- [ ] [test] The published payload is bounded, unit-specific and secret-free;
+      an over-budget payload truncates deterministically with markers
+- [ ] [test] The leader aggregates only from the databag (never a peer's report
+      file or a network endpoint)
 
 ## 7. Document and close
 - [ ] [docs] Document clustered mode in `docs/reference/` once behaviour lands
