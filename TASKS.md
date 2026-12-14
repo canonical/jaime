@@ -734,11 +734,7 @@ this task automates subsequent releases.
 
 Today a subordinate Jaime unit runs per principal unit, so a multi-unit application produces one independent incident, one LLM call and one report per unit, with no view of the cluster.
 
-Specified in `specs/261030-feature-clustered-operation/`: proposal, design,
-requirements and the task checklist. Self-contained: it does not depend on 6.1
-— the subordinate peer relation was verified on a real controller (see the
-spec's design), and the bounded, unit-specific publication payload is owned
-here.
+Specified in `specs/261030-feature-clustered-operation/`: proposal, design, requirements and the task checklist. Self-contained: it does not depend on 6.1 — the subordinate peer relation was verified on a real controller (see the spec's design), and the bounded, unit-specific publication payload is owned here.
 
 - [ ] Implement per its `tasks.md` (design agreed)
 
