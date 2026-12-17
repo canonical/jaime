@@ -1240,6 +1240,8 @@ Today a subordinate Jaime unit runs per principal unit, so a multi-unit applicat
 
 Aggregation is keyed by the monitored application, not by the peer set. All units of the Jaime subordinate share one peer relation, including units attached to different principals, so a Jaime related to both `postgresql` and `redis` has all of them as peers. Aggregating the peer set would merge unrelated workloads into one incident.
 
+In a multi-unit application the Jaime application leader owns the single automatic LLM call — for a lone unhealthy unit as well as for a cluster — and followers never call; a single-unit application is unchanged. The leader keeps one application-keyed aggregate entry (mode, member incident ids, the suggestion and its usage) in the peer application databag so it survives a leader change, and `show-status`, `list-incidents` and `show-usage` surface it only on the leader. A follower running `ask`, `get-suggestion` or `list-suggestions` for a leader-owned incident fails with a message naming the leader. Detail, the exact message and the rejected alternatives are in `specs/261030-feature-clustered-operation/`.
+
 This phase also owns deduplication when two Jaime units share a machine. See [Multiple Jaime units on one machine](#multiple-jaime-units-on-one-machine).
 
 Multi-application monitoring is not part of this phase. It landed in 4.3, bounded to a unit's own host, because that is the only scope the machine collectors can report on truthfully. Cross-machine visibility is what leader aggregation provides. See [Monitoring scope](#monitoring-scope).
