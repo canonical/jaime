@@ -11,9 +11,13 @@
       peers visible, peer unit databags readable, shared application databag,
       leader election, and a ≥128 KB databag write. Evidence is recorded in
       `design.md`.
+- [ ] [project] Amend the design while planning implementation: Decisions 8–11
+      (leader-owned automatic calls in multi-unit applications, application-keyed
+      aggregate entry in the application databag, leader-only read visibility,
+      actionable follower rejection) and the worked-example table.
 
 ## 2. Implement: peer relation and publication
-- [ ] [charm] Add a `peers:` relation to `charms/machine/charmcraft.yaml`
+- [ ] [charm] Add a `peers: cluster` relation to `charms/machine/charmcraft.yaml`
 - [ ] [python] New `jaime/cluster.py`: build the bounded, unit-specific
       publication payload (tiering, dedup, capping, redaction) as a versioned
       JSON structure
@@ -39,23 +43,32 @@
       trigger time; no explicit wait (Decision 3)
 - [ ] [python] Mark a peer stale when its last publication is older than 2× its
       own `failure-timeout-minutes`; never block on it
+- [ ] [python] Make the leader the sole owner of the automatic provider call in
+      a multi-unit application: one call per episode, `single` for a lone fault
+      and `cluster` at ≥2 unhealthy members; followers make none (Decision 8). A
+      single-unit application keeps its own per-unit call.
 
-## 4. Implement: cluster incident lifecycle
-- [ ] [python] A cluster incident model, keyed by monitored application,
-      distinct from the existing per-unit incident; correlates the per-unit
-      incidents opened by each peer
-- [ ] [charm] Store cluster incident state in the peer application databag (not
-      a single unit's local state), so it survives leader re-election
+## 4. Implement: aggregate and cluster incident lifecycle
+- [ ] [python] An application-keyed aggregate entry, distinct from the existing
+      per-unit incident: `mode` (`single`|`cluster`), `members`, `incident_id`,
+      `opened_at`/`closed_at`; correlates the per-unit incidents opened by each
+      peer (Decision 9)
+- [ ] [charm] Store the aggregate entry — including the leader unit name, the
+      suggestion and its usage — in the peer application databag, not a single
+      unit's local state, so it survives leader re-election (Decision 9)
 
 ## 5. Implement: leader-owned LLM call, actions and usage accounting
-- [ ] [python] One LLM call per cluster incident, made only by the leader
+- [ ] [python] One LLM call per leader-owned incident, made only by the leader;
+      the per-unit automatic call in a multi-unit application is suppressed
+      (Decision 8)
 - [ ] [charm] `ask`, `get-suggestion` and `list-suggestions` reject on a
-      follower for a clustered incident, naming the current leader unit
-      (Decision 4); unaffected for a non-clustered incident
-- [ ] [python] Leader-owned `usage_log` entry per cluster-incident LLM call; a
-      follower never writes its own entry for a clustered call
-- [ ] [charm] `show-usage` reports cluster-level totals for a clustered
-      incident, not one per unit
+      follower for a leader-owned (single or cluster) incident, before any
+      cache, with the actionable message of Decision 11; unaffected for a
+      single-unit application
+- [ ] [python] Leader-owned `usage_log` entry per leader-owned LLM call; a
+      follower never writes its own entry
+- [ ] [charm] `show-status`, `list-incidents` and `show-usage` surface the
+      aggregate entry on the leader only (Decision 10)
 
 ## 6. Test
 - [ ] [test] Two peers, same application, same fault: exactly one cluster
@@ -67,8 +80,18 @@
 - [ ] [test] Two peers, same machine, same watched unit: exactly one acts
       (lexically lower name), the other's status says it stood down
 - [ ] [test] `ask`/`get-suggestion`/`list-suggestions` on a follower for a
-      clustered incident fail and name the leader; unaffected for a
-      non-clustered incident
+      leader-owned (single or cluster) incident fail and name the leader;
+      unaffected for a single-unit application
+- [ ] [test] A lone fault in a three-unit application: the entry is `single`,
+      the leader makes the one call, followers make none, no cluster report
+- [ ] [test] The six worked-example commands (rows 1–6 in `design.md`) produce
+      the documented results
+- [ ] [test] A follower rejection names the leader and prints the command; the
+      fallback is used before the leader has published
+- [ ] [test] `show-status`/`show-usage` on a follower omit the aggregate entry;
+      on the leader they contain it
+- [ ] [test] A single-unit application is unaffected (its one unit keeps its
+      own automatic call)
 - [ ] [test] No double-counted usage across a leader change or across peers
 - [ ] [test] The published payload is bounded, unit-specific and secret-free;
       an over-budget payload truncates deterministically with markers
@@ -79,8 +102,9 @@
 - [ ] [docs] Document clustered mode in `docs/reference/` once behaviour lands
 - [ ] [project] Remove the "detect and report" dedup language from
       `ARCHITECTURE.md`'s "Multiple Jaime units on one machine" once this spec
-      ships, and record the design (aggregation key, leader scope, dedup rule,
-      follower-action behaviour) in `ARCHITECTURE.md`'s Phase 7 section
+      ships, and record the design (aggregation key, leader scope, leader-owned
+      automatic call, aggregate entry, dedup rule, follower-action behaviour,
+      read visibility) in `ARCHITECTURE.md`'s Phase 7 section
 - [ ] [project] On merge: set `Status: done` in `proposal.md` and update the
       descriptive sections of `ARCHITECTURE.md`, `TASKS.md` 7 and
       `CHANGELOG.md`

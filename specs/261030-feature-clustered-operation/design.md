@@ -4,7 +4,11 @@ Decisions 3 to 7 are this spec's own design calls; Decisions 1 and 2 restate
 what `ARCHITECTURE.md` Phase 7 already settled, so the rest of the design has a
 stated foundation to build on. Decisions 6 and 7 were added after the
 peer-relation spike (below) and settle the publication payload and the rejected
-report-fetch alternative.
+report-fetch alternative. Decisions 8 to 11 were added while planning the first
+implementation step: they settle how the automatic LLM call is owned in a
+multi-unit application (8), where the aggregate state and its usage live (9),
+who may see the aggregate entry (10), and the exact follower rejection message
+(11). A worked example of the agreed behaviour follows Decision 11.
 
 ## Verified: subordinate peer relation
 
@@ -125,8 +129,10 @@ Rejected:
 ## Decision 4: a follower rejects, it does not proxy or answer alone
 
 `ask`, `get-suggestion` and `list-suggestions`, run on a follower for a
-clustered incident, fail with a message naming the current leader unit. The
-operator (or a chat bot, per 4.15) re-runs the action against that unit.
+leader-owned incident — `single` or `cluster` (Decision 9) — fail with an
+actionable message naming the current leader unit and printing the command to
+re-run the action there (the exact message is Decision 11). The operator (or a
+chat bot, per 4.15) re-runs the action against that unit.
 
 Rejected:
 
@@ -248,6 +254,154 @@ Rejected:
   to bound. Tracked as a possible separate future spec with its own security
   review, not folded in here.
 
+## Decision 8: only the leader makes automatic calls in a multi-unit application
+
+A monitored application with more than one Jaime peer watching it — a multi-unit
+workload — has **exactly one automatic provider call per episode**, made by the
+Juju application leader of the Jaime subordinate, and only while that leader is
+itself watching the monitored application (the application scope of Decision 1).
+
+The one call covers either mode of Decision 9:
+
+- `single` — exactly one member (the leader or a follower) is unhealthy; the call
+  is for that member's incident.
+- `cluster` — two or more members are unhealthy together; the call is for the
+  cluster incident.
+
+Followers never make an automatic call for the application. A single-unit
+monitored application is unchanged: its one Jaime unit makes its own automatic
+call exactly as it does today.
+
+The leader builds the call's context from what it already has: its own collected
+evidence plus the peers' bounded published payloads (Decision 6) plus the
+leader's application-level evidence. It never reads a peer's report file
+(Decision 7). When the leader is itself the unhealthy unit it uses its own
+collected context, as today.
+
+Consequence of the leader-scope gap (see "Open implementation check"): if the
+Juju leader is not watching the application, no automatic call is made for it
+that cycle. Followers still do not call, so the application waits for the leader
+to watch it rather than falling back to N per-unit calls.
+
+Rejected:
+
+- **Keep per-unit automatic calls and add a cluster call.** Produces N+1 calls
+  for one cluster-wide fault — the duplicated cost this phase exists to remove.
+- **Let a follower own its own lone-fault call.** Reintroduces the
+  second/inconsistent answer Decision 4 rejects, and leaves the one-call rule
+  undefined for the cycle in which the fault becomes a cluster.
+
+## Decision 9: the leader keeps one application-keyed aggregate entry in the application databag
+
+The leader maintains **one entry per monitored application** in the peer
+**application** databag (`relation.data[self.app]`), keyed by the application
+name. The entry holds:
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `single` when exactly one member is unhealthy, `cluster` once two or more are |
+| `members` | `{jaime_unit: per_unit_incident_id}`, the member incidents being correlated |
+| `incident_id` | the leader-owned aggregate incident id (a fresh UUID) |
+| `opened_at` / `closed_at` | when the entry opened and, once done, closed |
+| `leader` | the owning unit's name, published so followers can name it |
+| `suggestion` | the generated suggestion, redacted and bounded, or absent |
+| `usage` | the token/cost record of the one call, or absent |
+
+The per-unit payloads of Decision 6 stay in each **unit** databag; this entry is
+separate and application-scoped, so it is not multiplied by the peer count.
+
+Lifecycle: the entry opens when at least one member is unhealthy, transitions
+from `single` to `cluster` when a second member goes unhealthy, and closes when
+no member still has an open incident for the application. Because it lives in the
+application databag it survives a leader re-election (requirement: a cluster
+incident survives a leader change), and every peer can read it — the trust
+boundary is the Jaime application's own units.
+
+Rejected:
+
+- **Keep the aggregate entry on the leader's local disk.** Lost on re-election,
+  which would reopen or duplicate the cluster incident the requirement says must
+  continue.
+- **Reuse `StatusTracker` under a synthetic key** (e.g. `cluster/<app>`).
+  `StatusTracker`, `show-status` and `show-usage` filter on
+  `unit_name.split("/")[0]`; a non-unit key would leak into those filters and
+  blur the per-unit state this phase deliberately leaves unchanged.
+
+## Decision 10: the aggregate entry is visible only on the leader
+
+`show-status`, `list-incidents` and `show-usage` surface the aggregate entry
+**only on the unit that owns it** — the leader. A follower running them reports
+its own per-unit state alone and does not render the aggregate entry.
+
+A follower still reads the application databag, but only to answer one question:
+*is this incident leader-owned, and who is the leader?* — which it needs to
+reject a write action (Decision 11). It does not expose aggregate content.
+
+Rejected:
+
+- **Every unit renders the aggregate entry.** Duplicates the leader's view
+  across N units and widens the surface that can drift from the single owner,
+  for no operator benefit over "run it on the leader".
+
+## Decision 11: the follower rejection is actionable and runs before any cache
+
+`ask`, `get-suggestion` and `list-suggestions`, run on a follower for a
+leader-owned incident, fail with a message that names the leader and prints the
+command to re-run there:
+
+```
+cannot <verb> for incident <short-id> (application '<app>'): it is handled by
+the application leader <leader-unit>.
+Re-run on the leader: juju run <leader-unit> <action> [params]
+```
+
+| `action` | `<verb>` | `[params]` |
+| --- | --- | --- |
+| `get-suggestion` | `get a suggestion` | none |
+| `ask` | `answer` | `question="..."` (the operator's question, if any) |
+| `list-suggestions` | `list suggestions` | `incident-id=<short-id>` |
+
+The ownership check runs **before** the suggestion-cache lookup, so a follower
+never returns a cached suggestion.
+
+If the leader has not published its unit name yet — the first cycle, or a leader
+that has not run — the action still fails, with a fallback that does not invent a
+unit:
+
+```
+cannot <verb> for incident <short-id> (application '<app>'): it is handled by
+the application leader, which has not published yet.
+Retry shortly, or run this action on the Jaime leader unit.
+```
+
+The message carries only the incident short id, the application name and the
+leader unit — no report content and no secrets.
+
+Rejected:
+
+- **A terse "run this on the leader" with no unit or command.** Leaves the
+  operator to find the leader themselves, which is the dead end Decision 4
+  exists to close.
+
+## Worked example: one unhealthy unit in a three-unit application
+
+`postgresql` is a three-unit application; `jaime/1` is the Juju leader of the
+`jaime` subordinate. Only `postgresql/0` is unhealthy, so the entry is `single`,
+not `cluster` (Decision 9).
+
+| # | Command | Result |
+| --- | --- | --- |
+| 1 | `juju run jaime/0 get-suggestion` | Fails (Decision 11): names `jaime/1` and prints the command to re-run there. No LLM call. |
+| 2 | `juju run jaime/1 get-suggestion` | Succeeds: the leader returns or generates the one suggestion for the `single` entry, from its own evidence plus the peers' payloads. |
+| 3 | `juju run jaime/0 ask question="..."` | Fails (Decision 11), names `jaime/1`. No LLM call. |
+| 4 | `juju run jaime/1 ask question="..."` | Succeeds: one call, appended as a turn on the aggregate entry. |
+| 5 | `juju run jaime/0 show-status` | Shows only `jaime/0`'s own per-unit record (`postgresql/0 = error`). The aggregate entry is not shown (Decision 10). |
+| 6 | `juju run jaime/1 show-status` | Shows the `single` aggregate entry for `postgresql` plus the leader's own monitored units. |
+
+`jaime/0` still writes its own per-unit report for `postgresql/0`; the leader's
+entry references it. If the Juju leader were `jaime/0`, ownership would follow
+`is_leader()` and the two units' roles in rows 1–6 would swap.
+
 ## Bounds and safety
 
 - Published peer context is the bounded, unit-specific payload of Decision 6,
@@ -260,20 +414,27 @@ Rejected:
   `ARCHITECTURE.md`'s "Conversational suggestions" section, which already
   turned down an in-charm HTTP listener for a related reason.
 - Leader-owned usage accounting means a follower never calls a provider for a
-  clustered incident (Decision 4), so there is no path to double-billing one
-  cluster incident across peers.
+  leader-owned incident (Decision 8), so there is no path to double-billing one
+  application's incident across peers, whether it is `single` or `cluster`.
+- The aggregate entry of Decision 9 is application-scoped, so it is stored once
+  per application rather than once per peer; its suggestion is redacted and
+  bounded before it is written, and the follower rejection message of Decision 11
+  carries no report content or secret.
 
 ## Edge cases
 
 | Case | Behaviour |
 |---|---|
-| Juju-elected application leader is not watching the relevant application this cycle | No leader acts for that incident this cycle; documented as a known gap, not solved here — see "Open implementation check" |
+| Juju-elected application leader is not watching the relevant application this cycle | No leader acts and no automatic call is made for that application this cycle; documented as a known gap, not solved here — see "Open implementation check" |
 | A peer never publishes (down, cordoned, crashed hook) | Marked stale using its own `failure-timeout-minutes` × 2; aggregation proceeds without it |
-| Leader changes mid-incident | New leader reads the same cluster incident id from the peer application databag and continues it; no reopen, no duplicate |
+| Leader changes mid-incident | New leader reads the same aggregate entry (mode, members, suggestion, usage) from the peer application databag and continues it; no reopen, no duplicate |
+| Leader unit is destroyed mid-incident | Juju re-elects; the new leader continues the same entry. The dead leader's local cluster report file is gone but is regenerable from the entry and the peers' payloads |
 | Two co-located Jaime units, same watched unit | Lexically lower unit name acts; the other's status says so |
-| `ask` on a follower for a clustered incident | Action fails, names the current leader unit; no LLM call |
-| `ask` on a follower for a *non*-clustered (single-unit) incident | Unaffected — behaves exactly as it does today |
-| All peers of an application are followers (leader not watching it) | Same as the first row: no aggregation this cycle for that application |
+| `ask`/`get-suggestion`/`list-suggestions` on a follower for a leader-owned (single or cluster) incident | Action fails, names the current leader unit with the command to re-run there; no LLM call |
+| A follower runs one of those actions before the leader has published | Fails with the fallback message of Decision 11; no LLM call |
+| Any of those actions on a follower for a *single-unit* application's incident | Unaffected — behaves exactly as it does today |
+| `show-status`/`list-incidents`/`show-usage` on a follower | Reports the follower's own per-unit state only; the aggregate entry is not shown (Decision 10) |
+| All peers of an application are followers (leader not watching it) | Same as the first row: no aggregation and no automatic call this cycle for that application |
 
 ## Open implementation check
 
