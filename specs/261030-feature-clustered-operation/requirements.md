@@ -64,3 +64,31 @@ and SHALL NOT wait for a peer that has not published recently.
 - **WHEN** the leader calls the provider for a cluster incident
 - **THEN** exactly one `usage_log` entry is recorded for that call
 - **AND** `show-usage` for that incident id reflects one call, not one per peer
+
+### Requirement: The published payload is bounded and unit-specific
+
+Each unit SHALL publish only a bounded, unit-specific projection of its
+evidence, never the full report and never application-level sections.
+
+#### Scenario: application-level evidence is published once
+- **WHEN** several peer units watch the same monitored application
+- **THEN** the charm config, available actions and charm links appear once in
+  the cluster report (supplied by the leader), not once per peer
+- **AND** each peer publishes only unit-specific evidence
+
+#### Scenario: the payload is bounded
+- **WHEN** a peer's unit-specific evidence exceeds the payload budget
+- **THEN** the payload is truncated deterministically (Tier 3, then Tier 2,
+  then Tier 1)
+- **AND** the truncation is marked and never blocks the unit
+- **AND** no secret is present in the published payload
+
+### Requirement: The leader never reads a peer's report file
+
+The leader SHALL aggregate only from the peer relation databag.
+
+#### Scenario: no report fetch
+- **WHEN** the leader builds a cluster report
+- **THEN** it uses the published payloads plus its own collected context
+- **AND** it does not read any other unit's report file, nor open a network
+  endpoint to a peer

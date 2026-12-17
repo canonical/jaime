@@ -1,10 +1,13 @@
 # Proposal: Clustered operation for machine charms
 
 Type: feature
-Status: proposed
+Status: agreed
 
-Tracks `TASKS.md` 7. Depends on `TASKS.md` 6.1 (the compacted-context
-projection peers publish).
+Tracks `TASKS.md` 7. Self-contained: it does **not** depend on `TASKS.md` 6.1
+(the prompt budget and compaction projection). That projection is built from a
+rendered report for a prompt; this phase needs a bounded, unit-specific payload
+for a Juju relation databag, which it defines itself (Decision 6 in `design.md`).
+Adopting 6.1 later is an optional follow-up, not a prerequisite.
 
 ## Why
 
@@ -23,9 +26,17 @@ on one machine" explicitly defers the fix to the peer relation this spec adds.
 ## What changes
 
 - A peer relation on the machine subordinate charm (`charms/machine/charmcraft.yaml`).
-- Every unit continuously publishes its own compacted local context (the 6.1
-  projection, not the raw report) and its current incident state to the peer
-  relation databag, on every monitoring cycle.
+- Every unit continuously publishes a bounded, **unit-specific** structured
+  payload (not the raw report) and its current incident state to its peer
+  relation databag, on every monitoring cycle. Application-level evidence
+  (charm config, available actions, charm links, charm metadata) is *not*
+  published — it is identical for every peer watching an application, and the
+  leader already has it from its own collection.
+- The peer relation databag is the **only** channel between units: the leader
+  never reads a follower's report file (there is no cross-unit filesystem, RPC
+  or action route, and no HTTP endpoint is added). Full per-unit reports stay on
+  each unit's disk and remain individually retrievable; the cluster report
+  references them.
 - A leader — restricted to the peers currently watching the same monitored
   application as the incident being aggregated, not the whole peer set —
   aggregates that published state into one cluster incident, keyed by the
@@ -58,13 +69,13 @@ on one machine" explicitly defers the fix to the peer relation this spec adds.
 ## Impact
 
 - `charms/machine/charmcraft.yaml` — new `peers:` relation
-- `charms/machine/src/charm.py` — peer data publication, leader election
-  scoped to the watched application, cluster incident wiring
-- `jaime-package/jaime/incident.py` (or a new module) — cluster incident model
+- `charms/machine/src/charm.py` — peer publication, leader election scoped to
+  the watched application, cluster incident wiring
+- `jaime-package/jaime/cluster.py` (new) — the bounded, unit-specific
+  publication payload (tiering, dedup, capping, redaction) and the cluster
+  incident model
 - `jaime-package/jaime/core.py` / `jaime-package/jaime/actions.py` — follower
   rejection for clustered-incident actions, leader-owned usage accounting
-- Depends on `jaime-package/jaime/projection.py` from 6.1 for the published
-  per-peer context
 - `tests/unit/`, `charms/machine/tests/`
 - `ARCHITECTURE.md` descriptive sections and `docs/reference/` — updated on
   close, not as part of this proposal
