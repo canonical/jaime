@@ -72,6 +72,8 @@ govern, audit and ground LLM access across Juju models without changing Harvest.
 
 ## Impact
 
+- `specs/261202-feature-harvest-provider/api-contract.md` (new; Harvest
+  `/v1/chat` request/response/error contract and `tracking_id` semantics)
 - `jaime-package/jaime/providers/harvest.py` (new)
 - `jaime-package/jaime/providers/base.py` (`keeps_conversation = False`)
 - `jaime-package/jaime/modes.py` (`Provider.HARVEST`)

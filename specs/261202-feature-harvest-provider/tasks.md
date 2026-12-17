@@ -2,6 +2,13 @@
 
 ## 1. Agree the design
 - [x] [project] Review and agree `proposal.md`, `design.md` and `requirements.md`
+- [x] [project] Address PR #70 review comments: record the Harvest API contract
+      in `api-contract.md`
+- [x] [project] Clarify `tracking_id` direction (client-supplied and persisted,
+      or server-generated when omitted) in `design.md`, `requirements.md` and
+      `api-contract.md`
+- [x] [project] Record the Cloudflare `524` deployment limitation and the
+      Harvest streaming/async follow-up
 
 ## 2. Architecture first
 - [ ] [docs] Update the AI provider, incident artifacts and configuration
