@@ -219,10 +219,16 @@ only while the unit has an open incident, and only when it changed (hash-gated),
 so a large databag is not rewritten every cycle. `last_published` drives the
 stale-peer rule (Decision 3).
 
-Budget: a small constant per peer (order 8–16 KB) — ample against the ≥128 KB
-observed, but multiplied by the number of peers sharing the relation. The
-per-relation *total* ceiling was not probed by the spike and is validated in
-implementation with 3+ peers.
+Budget: a small constant per peer (order 8–16 KB; the implementation uses 12 KB
+per published evidence blob), multiplied by the number of peers sharing the
+relation. The ≥128 KB the spike wrote was the OS per-argument limit on
+`relation-set`, not a Juju databag limit, so it does not bind. Juju's quota
+table gives a key-length limit (256) and a ~64 KiB per-value limit; the `ops`
+maintainers note those are declared for charm state, and that for relations the
+only hard limit is Mongo's ~16 MB document size — and MB-scale databags break
+`juju status` and the all-watcher regardless. Each `evidence:<app>` is its own
+databag value, so the per-value limit is what matters and 12 KB sits far below
+it. The per-relation *total* is measured in implementation with 3+ peers.
 
 Rejected:
 

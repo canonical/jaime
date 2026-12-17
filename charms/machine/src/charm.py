@@ -13,6 +13,14 @@ from ops.hookcmds import goal_state
 from ops.main import main
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, ModelError
 
+from jaime.cluster import (
+    bound_evidence,
+    build_evidence,
+    build_state,
+    deserialize,
+    incident_state,
+    serialize,
+)
 from jaime.collector import collect_context
 from jaime.controller import (
     ControllerAuthError,
@@ -35,6 +43,20 @@ from jaime.timeutil import utc_now_iso
 logger = logging.getLogger(__name__)
 
 
+def co_located_actor(self_name: str, peer_names) -> str | None:
+    """The unit that acts for co-located units, or None when there are no peers.
+
+    Decision 5: when two Jaime units share a machine and both watch the same
+    co-located unit, the lexicographically lower unit name acts and the other
+    stands down. Each unit computes this independently from its own name and the
+    co-located peer names, so no election round-trip is needed.
+    """
+    names = sorted(set(peer_names) | {self_name})
+    if len(names) < 2:
+        return None
+    return names[0]
+
+
 class JaimeCharm(CoreMixin, CharmBase):
     _diagnostics_dir = "/var/lib/jaime"
     _diagnostics_path = f"{_diagnostics_dir}/diagnostics.json"
@@ -53,6 +75,8 @@ class JaimeCharm(CoreMixin, CharmBase):
         self.framework.observe(self.on.principal_relation_changed, self._on_principal_changed)
         self.framework.observe(self.on.principal_relation_joined, self._on_principal_joined)
         self.framework.observe(self.on.principal_relation_broken, self._on_principal_broken)
+        self.framework.observe(self.on.cluster_relation_joined, self._on_cluster_relation_changed)
+        self.framework.observe(self.on.cluster_relation_changed, self._on_cluster_relation_changed)
 
         self.framework.observe(self.on.collect_context_action, self._on_action_collect_context)
         self.framework.observe(self.on.generate_report_action, self._on_action_generate_report)
@@ -92,6 +116,7 @@ class JaimeCharm(CoreMixin, CharmBase):
 
         if not relations:
             self.unit.status = MaintenanceStatus("waiting for principal relation")
+            self._publish_cluster_state()
             return
 
         # The principal is always monitored, and always from the local
@@ -105,6 +130,7 @@ class JaimeCharm(CoreMixin, CharmBase):
         # the unit status.
         error_status = None
         other_jaime: list[str] = []
+        co_located_units: set[str] = set()
         if self._watch_applications():
             prereq = self._prerequisite_error()
             if prereq:
@@ -116,16 +142,26 @@ class JaimeCharm(CoreMixin, CharmBase):
                     error_status = self._controller_error_status(e)
                 else:
                     now_iso = utc_now_iso()
+                    co_located_units = set(statuses)
                     observations += [
                         (unit_name, info["status"], info.get("since") or now_iso, info.get("message", ""))
                         for unit_name, info in statuses.items()
                     ]
 
+        # Same-machine dedup (Decision 5): when another Jaime unit on this host is
+        # watching the same co-located units and has the lexically lower name,
+        # this unit stands down for them and says so in its status.
+        lower_peer = self._same_machine_dedup(other_jaime)
+        if lower_peer is not None:
+            observations = [obs for obs in observations if obs[0] not in co_located_units]
+
         self._process_units(observations)
+        self._publish_cluster_state()
         if error_status is not None:
             self.unit.status = error_status
             return
-        self._report_other_jaime_units(other_jaime)
+        if lower_peer is not None:
+            self._report_stand_down(lower_peer)
 
     def _monitored_applications(self) -> list[str]:
         """Applications resolved as monitored, derived from persisted state.
@@ -224,10 +260,10 @@ class JaimeCharm(CoreMixin, CharmBase):
         """Other Jaime units co-located on this machine, if any.
 
         They can only be seen through the controller, so this is empty on the
-        credential-free default path. Two Jaime units on one host would open
-        duplicate incidents for the same fault; deduplicating needs the peer
-        relation and is deferred to Phase 6.1, so for now the case is detected
-        and reported.
+        credential-free default path. Two Jaime units on one host watching the
+        same co-located unit would otherwise open duplicate incidents for the
+        same fault; Phase 7 deduplicates them through the ``cluster`` peer
+        relation (Decision 5), see ``_same_machine_dedup``.
         """
         if not machine:
             return []
@@ -238,15 +274,29 @@ class JaimeCharm(CoreMixin, CharmBase):
             if name != self.unit.name and app_of(name) == self.app.name and info.get("machine") == machine
         )
 
-    def _report_other_jaime_units(self, other_jaime: list[str]) -> None:
-        if not other_jaime:
-            return
-        logger.warning("other Jaime units co-located on this machine: %s", other_jaime)
+    def _same_machine_dedup(self, other_jaime: list[str]) -> str | None:
+        """Return the peer this unit stands down for, or None when this unit acts.
+
+        Only peers on the ``cluster`` relation that are co-located on this
+        machine count. With no relation, or no lower-named co-located peer, this
+        unit keeps acting for the co-located units (Decision 5).
+        """
+        relation = self._cluster_relation()
+        if relation is None:
+            return None
+        peer_names = {unit.name for unit in relation.units}
+        co_located = [peer for peer in other_jaime if peer in peer_names]
+        actor = co_located_actor(self.unit.name, co_located)
+        if actor is None or actor == self.unit.name:
+            return None
+        return actor
+
+    def _report_stand_down(self, acting_peer: str) -> None:
+        """Say in the unit status that another peer is handling the co-located units."""
+        logger.warning("standing down for co-located units: %s acts on this machine", acting_peer)
         if isinstance(self.unit.status, ActiveStatus) and self.unit.status.message.startswith("Ready"):
             self.unit.status = ActiveStatus(
-                f"{self._ready_message()}; {len(other_jaime)} other Jaime unit(s) "
-                f"on this machine ({', '.join(other_jaime)}); duplicate reports "
-                "possible (deduplication deferred to Phase 6.1)"
+                f"{self._ready_message()}; standing down for co-located units ({acting_peer} acts on this machine)"
             )
 
     def _principal_observations(self) -> list[tuple[str, str, str, str]]:
@@ -353,6 +403,82 @@ class JaimeCharm(CoreMixin, CharmBase):
             {},
             "principal config",
         )
+
+    # ------------------------------------------------------------------
+    # Cluster peer publication
+    # ------------------------------------------------------------------
+
+    def _cluster_relation(self):
+        """The ``cluster`` peer relation, or None when it is not established yet."""
+        try:
+            return self.model.get_relation("cluster")
+        except ModelError:
+            return None
+
+    def _on_cluster_relation_changed(self, event):
+        logger.debug("cluster relation changed: %s", event.relation)
+        with self._hook_cache():
+            self._publish_cluster_state()
+
+    def _publish_cluster_state(self) -> None:
+        """Publish this unit's identity and per-application incident state.
+
+        Written every monitoring cycle; the unit databag is the only channel to
+        peers. A no-op while the relation is absent, so the credential-free
+        default path and unit tests without the relation are unchanged.
+        """
+        relation = self._cluster_relation()
+        if relation is None:
+            return
+
+        monitored = set(self._monitored_applications())
+        open_incidents = {}
+        for unit_name, entry in self._status_tracker.entries():
+            app = app_of(unit_name)
+            if app not in monitored:
+                continue
+            incident = entry.get("incident") or {}
+            if not incident or incident.get("closed_at") is not None:
+                continue
+            open_incidents[app] = incident_state(unit_name, entry)
+
+        data = relation.data[self.unit]
+        data["state"] = serialize(build_state(self.unit.name, monitored, open_incidents, utc_now_iso()))
+
+        # Drop evidence for applications that no longer have an open incident.
+        for key in list(data.keys()):
+            if key.startswith("evidence:") and key.split(":", 1)[1] not in open_incidents:
+                del data[key]
+
+    def _write_incident_report(self, unit_name, workload, first_seen, message, incident_id, versioned):
+        """Write the report, then publish its bounded projection to peers.
+
+        Publishing is best-effort: a peer-relation failure must never break the
+        incident's own report.
+        """
+        context, path = super()._write_incident_report(unit_name, workload, first_seen, message, incident_id, versioned)
+        try:
+            self._publish_evidence(unit_name, context)
+        except Exception as e:
+            logger.debug("could not publish cluster evidence for %s: %s", unit_name, e)
+        return context, path
+
+    def _publish_evidence(self, unit_name: str, context: dict) -> None:
+        """Publish a unit's bounded evidence digest, only while open and only when changed."""
+        relation = self._cluster_relation()
+        if relation is None:
+            return
+        app = app_of(unit_name)
+        if app not in set(self._monitored_applications()):
+            return
+
+        evidence = bound_evidence(build_evidence(self.unit.name, app, context or {}))
+        data = relation.data[self.unit]
+        key = f"evidence:{app}"
+        existing = data.get(key, "")
+        if existing and deserialize(existing).get("hash") == evidence.get("hash"):
+            return
+        data[key] = serialize(evidence)
 
     # ------------------------------------------------------------------
     # Diagnostics plan
