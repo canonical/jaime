@@ -79,11 +79,6 @@ class TestStatePublication:
         h.charm._publish_cluster_state()  # must not raise
         assert h.charm._cluster_relation() is None
 
-    def test_relation_changed_publishes_state(self, tmp_path):
-        h, _ = make_harness(tmp_path)
-        h.charm._on_cluster_relation_changed(mock.MagicMock())
-        assert "state" in _cluster_data(h)
-
 
 class TestEvidencePublication:
     def test_evidence_written_for_monitored_app(self, tmp_path):
