@@ -75,8 +75,6 @@ class JaimeCharm(CoreMixin, CharmBase):
         self.framework.observe(self.on.principal_relation_changed, self._on_principal_changed)
         self.framework.observe(self.on.principal_relation_joined, self._on_principal_joined)
         self.framework.observe(self.on.principal_relation_broken, self._on_principal_broken)
-        self.framework.observe(self.on.cluster_relation_joined, self._on_cluster_relation_changed)
-        self.framework.observe(self.on.cluster_relation_changed, self._on_cluster_relation_changed)
 
         self.framework.observe(self.on.collect_context_action, self._on_action_collect_context)
         self.framework.observe(self.on.generate_report_action, self._on_action_generate_report)
@@ -415,17 +413,16 @@ class JaimeCharm(CoreMixin, CharmBase):
         except ModelError:
             return None
 
-    def _on_cluster_relation_changed(self, event):
-        logger.debug("cluster relation changed: %s", event.relation)
-        with self._hook_cache():
-            self._publish_cluster_state()
-
     def _publish_cluster_state(self) -> None:
         """Publish this unit's identity and per-application incident state.
 
-        Written every monitoring cycle; the unit databag is the only channel to
-        peers. A no-op while the relation is absent, so the credential-free
-        default path and unit tests without the relation are unchanged.
+        Written every monitoring cycle from ``_monitor`` (Decision 2). It is
+        deliberately *not* published from a relation-changed handler: writing
+        the databag there fires relation-changed on the peers, whose own writes
+        fire it back, a feedback loop. The leader reads whatever is current on
+        its own cycle instead (Decision 3). A no-op while the relation is
+        absent, so the credential-free default path and unit tests without the
+        relation are unchanged.
         """
         relation = self._cluster_relation()
         if relation is None:
