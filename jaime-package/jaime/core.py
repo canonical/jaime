@@ -156,6 +156,57 @@ class CoreMixin(ActionsMixin):
         """
         return []
 
+    def _auto_suggest_enabled(self, unit_name: str) -> bool:
+        """Whether this unit may make its own automatic provider call.
+
+        True by default (the k8s charm, and a single-unit application). The
+        machine charm returns False when the incident's application is watched
+        by more than one Jaime unit, because the leader's aggregate entry owns
+        that call instead (Decision 8).
+        """
+        return True
+
+    # ------------------------------------------------------------------
+    # Cluster hooks (defaults: no clustering, so k8s is unaffected)
+    # ------------------------------------------------------------------
+
+    def _leader_redirect(self, unit_name: str, incident: dict):
+        """The unit to redirect a leader-owned incident's action to.
+
+        ``None`` when this unit serves the incident; a unit name to redirect to;
+        ``""`` when the incident is leader-owned but the leader is not yet
+        published. The machine charm implements this from the peer relation.
+        """
+        return None
+
+    def _aggregate_open(self) -> list:
+        """Open aggregate entries this unit owns (leader only); ``[]`` by default."""
+        return []
+
+    def _aggregate_lookup(self, incident_id: str):
+        """The aggregate entry with this incident id, or None."""
+        return None
+
+    def _aggregate_report_content(self, entry: dict) -> str:
+        """The stored cluster report for an aggregate entry, or ''."""
+        return ""
+
+    def _aggregate_save(self, entry: dict) -> None:
+        """Persist an aggregate entry (leader only); a no-op by default."""
+        return None
+
+    def _aggregate_status_records(self) -> list:
+        """Extra ``show-status`` rows for open aggregate entries (leader only)."""
+        return []
+
+    def _aggregate_turns(self, incident_id: str):
+        """The stored turns of an aggregate incident, or None."""
+        return None
+
+    def _aggregate_all_usage(self) -> list:
+        """Usage entries for every aggregate call (leader only)."""
+        return []
+
     def _ready_message(self) -> str:
         """Active-status text, naming the monitored applications when there are any."""
         apps = self._monitored_applications()
@@ -746,12 +797,15 @@ class CoreMixin(ActionsMixin):
         self._audit_report(ts, unit_name, incident.id, context, report_path, reason="open")
 
         # Suggest: the provider reads the stored report, never the live context.
-        with open(report_path) as f:
-            report_content = f.read()
+        # In a multi-unit application the automatic call is owned by the leader's
+        # aggregate entry instead (Decision 8), so this unit skips its own.
+        if self._auto_suggest_enabled(unit_name):
+            with open(report_path) as f:
+                report_content = f.read()
 
-        suggestion = self._run_mode_logic(report_content, block_on_error=False)
-        if suggestion is not None:
-            self._store_suggestion(unit_name, incident.to_dict(), suggestion)
-        elif self._last_ai_error:
-            self._status_tracker.set_ai_error(unit_name, self._last_ai_error)
+            suggestion = self._run_mode_logic(report_content, block_on_error=False)
+            if suggestion is not None:
+                self._store_suggestion(unit_name, incident.to_dict(), suggestion)
+            elif self._last_ai_error:
+                self._status_tracker.set_ai_error(unit_name, self._last_ai_error)
         return self._incident_status(unit_name, status, incident.to_dict())

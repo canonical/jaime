@@ -8,5 +8,6 @@ charm exposes, and the shape of an incident report.
 
 configuration
 actions
+clustered_operation
 incident_report
 ```

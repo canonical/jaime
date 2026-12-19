@@ -620,10 +620,11 @@ Jaime units can share a host. With `watch-applications` set, both would monitor
 the same co-located units and open duplicate incidents for the same fault,
 which means duplicate reports and duplicate LLM calls.
 
-This is a known limitation, not a solved problem. Jaime detects the case and
-reports it in its unit status rather than silently double-billing. Deduplicating
-properly needs the peer relation introduced in Phase 7.1, so it is deferred to
-there.
+Phase 7 deduplicates this through the machine charm's `cluster` peer relation.
+When two co-located Jaime units watch the same co-located unit, the unit with
+the lexicographically lower name acts and the other stands down, saying so in
+its unit status. See Phase 7, and `docs/reference/clustered_operation.md` for
+the operator-facing description.
 
 ### Kubernetes standalone
 

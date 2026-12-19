@@ -17,6 +17,7 @@ from ops.model import ActiveStatus
 from jaime.incident import Incident, Turn
 from jaime.logging import list_incidents, rotate_audit_log
 from jaime.modes import Mode
+from jaime.names import app_of
 from jaime.redact import redact_text
 from jaime.report import report_path
 from jaime.timeutil import utc_now_iso
@@ -63,6 +64,27 @@ def summarise_usage(entries: list[dict], folded: dict[str, dict] | None = None) 
 class ActionsMixin:
     """The Juju action handlers of the Jaime charms."""
 
+    def _redirect_message(self, verb, action, app, short_id, leader, params="") -> str:
+        """The actionable Decision 11 message for a leader-owned incident (or the fallback)."""
+        if leader:
+            hint = f"juju run {leader} {action}" + (f" {params}" if params else "")
+            return (
+                f"cannot {verb} for incident {short_id} (application '{app}'): it is handled by "
+                f"the application leader {leader}.\nRe-run on the leader: {hint}"
+            )
+        return (
+            f"cannot {verb} for incident {short_id} (application '{app}'): it is handled by the "
+            f"application leader, which has not published yet.\nRetry shortly, or run this action "
+            "on the Jaime leader unit."
+        )
+
+    def _per_unit_redirect(self, action, verb, unit_name, incident, params="") -> str | None:
+        """Rejection message when a per-unit incident is leader-owned by another unit."""
+        leader = self._leader_redirect(unit_name, incident)
+        if leader is None:
+            return None
+        return self._redirect_message(verb, action, app_of(unit_name), (incident.get("id") or "")[:8], leader, params)
+
     def _on_action_show_status(self, event):
         """Return the current monitoring state for every monitored unit.
 
@@ -92,33 +114,39 @@ class ActionsMixin:
             for unit_name, entry in self._status_tracker.entries()
             if unit_name.split("/")[0] in monitored
         ]
+        # The leader adds its open aggregate entries; a follower omits them.
+        records.extend(self._aggregate_status_records())
         event.set_results({"result": json.dumps(records, indent=2)})
 
     def _on_action_show_usage(self, event):
         """Usage summary. Folded (old) entries count in the global totals only.
 
         Folded entries no longer carry an incident id, so a per-incident view
-        and ``total_incidents`` only see the retained entries.
+        and ``total_incidents`` only see the retained entries. On the leader, a
+        cluster incident's single call is included, by id and in the totals.
         """
         incident_id = event.params.get("incident-id", "").strip()
         all_entries = self._status_tracker.all_usage_log()
         folded = self._status_tracker.folded_usage()
-
-        if not all_entries and not folded:
-            event.set_results({"result": json.dumps({"message": "no usage recorded yet"}, indent=2)})
-            return
+        cluster_entries = self._aggregate_all_usage()
 
         if incident_id:
+            cluster = [e for e in cluster_entries if e.get("incident_id") == incident_id]
             entries = [e for e in all_entries if e.get("incident_id") == incident_id]
-            if not entries:
+            if not entries and not cluster:
                 event.fail(f"no usage found for incident {incident_id}")
                 return
-            summary = summarise_usage(entries)
+            summary = summarise_usage(entries + cluster)
             summary["incident_id"] = incident_id
         else:
-            summary = summarise_usage(all_entries, folded)
-            summary["total_incidents"] = len({e.get("incident_id") for e in all_entries})
-            summary["total_calls"] = len(all_entries) + sum(m.get("calls", 0) for m in folded.values())
+            if not all_entries and not folded and not cluster_entries:
+                event.set_results({"result": json.dumps({"message": "no usage recorded yet"}, indent=2)})
+                return
+            summary = summarise_usage(all_entries + cluster_entries, folded)
+            summary["total_incidents"] = len({e.get("incident_id") for e in all_entries + cluster_entries})
+            summary["total_calls"] = (
+                len(all_entries) + len(cluster_entries) + sum(m.get("calls", 0) for m in folded.values())
+            )
 
         event.set_results({"result": json.dumps(summary, indent=2)})
 
@@ -127,11 +155,23 @@ class ActionsMixin:
         force = bool(event.params.get("force", False))
         context_hash = hashlib.sha256(additional_context.encode()).hexdigest() if additional_context else ""
 
+        # On the leader, an open aggregate entry takes precedence: that is where
+        # a multi-unit application's one call and its suggestion live.
+        aggregates = self._aggregate_open()
+        if len(aggregates) == 1:
+            self._serve_aggregate_suggestion(event, aggregates[0], additional_context, force, context_hash)
+            return
+
         open_incidents = self._status_tracker.incidents()
         if not open_incidents:
             event.fail("no open incident found")
             return
         unit_name, _entry, inc = open_incidents[0]
+
+        redirect = self._per_unit_redirect("get-suggestion", "get a suggestion", unit_name, inc)
+        if redirect:
+            event.fail(redirect)
+            return
 
         cached = None if force else self._cached_suggestion(inc, additional_context, context_hash)
         if cached:
@@ -172,6 +212,56 @@ class ActionsMixin:
         self._store_suggestion(unit_name, inc, suggestion)
         results = {
             "incident-id": inc["id"],
+            "description": suggestion.description,
+            "commands": "\n".join(suggestion.commands),
+            "command-count": len(suggestion.commands),
+            "generated-at": suggestion.generated_at,
+            "cached": "false",
+        }
+        results.update(self._usage_results(suggestion.usage))
+        event.set_results(results)
+
+    def _serve_aggregate_suggestion(self, event, entry, additional_context, force, context_hash):
+        """Serve ``get-suggestion`` from an aggregate entry (leader only)."""
+        incident = Incident.from_dict(entry.get("incident") or {})
+        cached = None if force else next((turn for turn in reversed(incident.turns) if not turn.question), None)
+        if cached is not None:
+            event.set_results(
+                {
+                    "incident-id": incident.id,
+                    "turn-id": cached.id,
+                    "description": cached.description,
+                    "commands": "\n".join(cached.commands),
+                    "command-count": len(cached.commands),
+                    "generated-at": cached.generated_at,
+                    "cached": "true",
+                }
+            )
+            return
+
+        mode = self._mode()
+        if mode is None:
+            event.fail(f"invalid mode '{self.model.config.get('mode')}'")
+            return
+        if mode == Mode.OBSERVE:
+            event.fail("no suggestion available: mode is 'observe'")
+            return
+
+        report_content = self._aggregate_report_content(entry)
+        if not report_content:
+            event.fail("cluster report not found")
+            return
+
+        suggestion = self._run_mode_logic(report_content, additional_context)
+        if suggestion is None:
+            event.fail("could not generate suggestion")
+            return
+
+        incident = incident.append_turn(Turn.from_suggestion(suggestion)).prune_turns()
+        entry["incident"] = incident.to_dict()
+        self._aggregate_save(entry)
+        results = {
+            "incident-id": incident.id,
             "description": suggestion.description,
             "commands": "\n".join(suggestion.commands),
             "command-count": len(suggestion.commands),
@@ -256,6 +346,26 @@ class ActionsMixin:
             event.fail(f"ask requires mode=suggest (current mode is '{current}')")
             return
 
+        # An aggregate id names the leader's cluster incident; serve it there and
+        # redirect a follower (Decision 11).
+        if incident_id:
+            entry = self._aggregate_lookup(incident_id)
+            if entry is not None:
+                if not self.unit.is_leader():
+                    event.fail(
+                        self._redirect_message(
+                            "answer",
+                            "ask",
+                            entry.get("app", ""),
+                            incident_id[:8],
+                            entry.get("leader", ""),
+                            f'question="{question}"',
+                        )
+                    )
+                    return
+                self._ask_aggregate(event, entry, question)
+                return
+
         # An explicit id may name a closed incident (follow-up after recovery);
         # without one, the question goes to the single open incident.
         matches = [(unit_name, inc) for unit_name, _entry, inc in self._status_tracker.incidents(incident_id)]
@@ -271,6 +381,11 @@ class ActionsMixin:
             event.fail(f"several open incidents, pass incident-id (one of: {ids})")
             return
         unit_name, inc = matches[0]
+
+        redirect = self._per_unit_redirect("ask", "answer", unit_name, inc, f'question="{question}"')
+        if redirect:
+            event.fail(redirect)
+            return
 
         report_content, error = self._read_report(inc)
         if error:
@@ -311,11 +426,82 @@ class ActionsMixin:
         results.update(self._usage_results(turn.usage))
         event.set_results(results)
 
+    def _ask_aggregate(self, event, entry, question):
+        """Append one conversational turn to the leader's aggregate entry."""
+        incident = Incident.from_dict(entry.get("incident") or {})
+        report_content = self._aggregate_report_content(entry)
+        if not report_content:
+            event.fail("cluster report not found")
+            return
+
+        history = [
+            {"id": t.id, "question": t.question, "description": t.description, "commands": list(t.commands)}
+            for t in incident.turns
+        ]
+        suggestion = self._run_mode_logic(report_content, question=question, history=history, block_on_error=False)
+        if suggestion is None:
+            reason = self._last_ai_error or "no answer was generated"
+            event.fail(f"could not answer the question: {reason}")
+            return
+
+        incident = incident.append_turn(Turn.from_suggestion(suggestion, question=question)).prune_turns()
+        entry["incident"] = incident.to_dict()
+        self._aggregate_save(entry)
+        turn = incident.turns[-1]
+        results = {
+            "incident-id": incident.id,
+            "turn-id": turn.id,
+            "description": turn.description,
+            "commands": "\n".join(turn.commands),
+            "command-count": len(turn.commands),
+            "generated-at": turn.generated_at,
+        }
+        results.update(self._usage_results(turn.usage))
+        event.set_results(results)
+
     def _on_action_list_suggestions(self, event):
         """Return the conversation for an incident as a JSON array."""
         incident_id = (event.params.get("incident-id") or "").strip()
+
+        if incident_id:
+            entry = self._aggregate_lookup(incident_id)
+            if entry is not None:
+                if not self.unit.is_leader():
+                    event.fail(
+                        self._redirect_message(
+                            "list suggestions",
+                            "list-suggestions",
+                            entry.get("app", ""),
+                            incident_id[:8],
+                            entry.get("leader", ""),
+                            f"incident-id={incident_id[:8]}",
+                        )
+                    )
+                    return
+                turns = self._aggregate_turns(incident_id) or []
+                records = [
+                    {
+                        "incident_id": incident_id,
+                        "unit": "cluster",
+                        "turn_id": turn.get("id", ""),
+                        "question": turn.get("question", ""),
+                        "generated_at": turn.get("generated_at", ""),
+                        "report_file": turn.get("report_file", ""),
+                        "description": turn.get("description", ""),
+                    }
+                    for turn in turns
+                ]
+                event.set_results({"result": json.dumps(records)})
+                return
+
         records = []
         for unit_name, _entry, inc in self._status_tracker.incidents(incident_id, include_closed=True):
+            redirect = self._per_unit_redirect(
+                "list-suggestions", "list suggestions", unit_name, inc, f"incident-id={(inc.get('id') or '')[:8]}"
+            )
+            if redirect:
+                event.fail(redirect)
+                return
             for turn in inc.get("turns") or []:
                 records.append(
                     {
