@@ -13,7 +13,16 @@ from ops.hookcmds import goal_state
 from ops.main import main
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, ModelError
 
-from jaime.collector import collect_context
+from jaime.aggregate import build_members, entry_new, member_map, mode_for, render_cluster_report
+from jaime.cluster import (
+    bound_evidence,
+    build_evidence,
+    build_state,
+    deserialize,
+    incident_state,
+    serialize,
+)
+from jaime.collector import collect_charm_config, collect_context
 from jaime.controller import (
     ControllerAuthError,
     ControllerError,
@@ -28,11 +37,27 @@ from jaime.diagnostics import (
     validate_diagnostics,
     write_diagnostics_file,
 )
+from jaime.incident import Incident, Turn
 from jaime.names import app_of
 from jaime.principal import StatusTracker
-from jaime.timeutil import utc_now_iso
+from jaime.report import report_path
+from jaime.timeutil import utc_now, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+
+def co_located_actor(self_name: str, peer_names) -> str | None:
+    """The unit that acts for co-located units, or None when there are no peers.
+
+    Decision 5: when two Jaime units share a machine and both watch the same
+    co-located unit, the lexicographically lower unit name acts and the other
+    stands down. Each unit computes this independently from its own name and the
+    co-located peer names, so no election round-trip is needed.
+    """
+    names = sorted(set(peer_names) | {self_name})
+    if len(names) < 2:
+        return None
+    return names[0]
 
 
 class JaimeCharm(CoreMixin, CharmBase):
@@ -92,6 +117,7 @@ class JaimeCharm(CoreMixin, CharmBase):
 
         if not relations:
             self.unit.status = MaintenanceStatus("waiting for principal relation")
+            self._publish_cluster_state()
             return
 
         # The principal is always monitored, and always from the local
@@ -105,6 +131,7 @@ class JaimeCharm(CoreMixin, CharmBase):
         # the unit status.
         error_status = None
         other_jaime: list[str] = []
+        co_located_units: set[str] = set()
         if self._watch_applications():
             prereq = self._prerequisite_error()
             if prereq:
@@ -116,16 +143,27 @@ class JaimeCharm(CoreMixin, CharmBase):
                     error_status = self._controller_error_status(e)
                 else:
                     now_iso = utc_now_iso()
+                    co_located_units = set(statuses)
                     observations += [
                         (unit_name, info["status"], info.get("since") or now_iso, info.get("message", ""))
                         for unit_name, info in statuses.items()
                     ]
 
+        # Same-machine dedup (Decision 5): when another Jaime unit on this host is
+        # watching the same co-located units and has the lexically lower name,
+        # this unit stands down for them and says so in its status.
+        lower_peer = self._same_machine_dedup(other_jaime)
+        if lower_peer is not None:
+            observations = [obs for obs in observations if obs[0] not in co_located_units]
+
         self._process_units(observations)
+        self._publish_cluster_state()
+        self._aggregate()
         if error_status is not None:
             self.unit.status = error_status
             return
-        self._report_other_jaime_units(other_jaime)
+        if lower_peer is not None:
+            self._report_stand_down(lower_peer)
 
     def _monitored_applications(self) -> list[str]:
         """Applications resolved as monitored, derived from persisted state.
@@ -224,10 +262,10 @@ class JaimeCharm(CoreMixin, CharmBase):
         """Other Jaime units co-located on this machine, if any.
 
         They can only be seen through the controller, so this is empty on the
-        credential-free default path. Two Jaime units on one host would open
-        duplicate incidents for the same fault; deduplicating needs the peer
-        relation and is deferred to Phase 6.1, so for now the case is detected
-        and reported.
+        credential-free default path. Two Jaime units on one host watching the
+        same co-located unit would otherwise open duplicate incidents for the
+        same fault; Phase 7 deduplicates them through the ``cluster`` peer
+        relation (Decision 5), see ``_same_machine_dedup``.
         """
         if not machine:
             return []
@@ -238,15 +276,29 @@ class JaimeCharm(CoreMixin, CharmBase):
             if name != self.unit.name and app_of(name) == self.app.name and info.get("machine") == machine
         )
 
-    def _report_other_jaime_units(self, other_jaime: list[str]) -> None:
-        if not other_jaime:
-            return
-        logger.warning("other Jaime units co-located on this machine: %s", other_jaime)
+    def _same_machine_dedup(self, other_jaime: list[str]) -> str | None:
+        """Return the peer this unit stands down for, or None when this unit acts.
+
+        Only peers on the ``cluster`` relation that are co-located on this
+        machine count. With no relation, or no lower-named co-located peer, this
+        unit keeps acting for the co-located units (Decision 5).
+        """
+        relation = self._cluster_relation()
+        if relation is None:
+            return None
+        peer_names = {unit.name for unit in relation.units}
+        co_located = [peer for peer in other_jaime if peer in peer_names]
+        actor = co_located_actor(self.unit.name, co_located)
+        if actor is None or actor == self.unit.name:
+            return None
+        return actor
+
+    def _report_stand_down(self, acting_peer: str) -> None:
+        """Say in the unit status that another peer is handling the co-located units."""
+        logger.warning("standing down for co-located units: %s acts on this machine", acting_peer)
         if isinstance(self.unit.status, ActiveStatus) and self.unit.status.message.startswith("Ready"):
             self.unit.status = ActiveStatus(
-                f"{self._ready_message()}; {len(other_jaime)} other Jaime unit(s) "
-                f"on this machine ({', '.join(other_jaime)}); duplicate reports "
-                "possible (deduplication deferred to Phase 6.1)"
+                f"{self._ready_message()}; standing down for co-located units ({acting_peer} acts on this machine)"
             )
 
     def _principal_observations(self) -> list[tuple[str, str, str, str]]:
@@ -353,6 +405,367 @@ class JaimeCharm(CoreMixin, CharmBase):
             {},
             "principal config",
         )
+
+    # ------------------------------------------------------------------
+    # Cluster peer publication
+    # ------------------------------------------------------------------
+
+    def _cluster_relation(self):
+        """The ``cluster`` peer relation, or None when it is not established yet."""
+        try:
+            return self.model.get_relation("cluster")
+        except ModelError:
+            return None
+
+    def _publish_cluster_state(self) -> None:
+        """Publish this unit's identity and per-application incident state.
+
+        Written every monitoring cycle from ``_monitor`` (Decision 2). It is
+        deliberately *not* published from a relation-changed handler: writing
+        the databag there fires relation-changed on the peers, whose own writes
+        fire it back, a feedback loop. The leader reads whatever is current on
+        its own cycle instead (Decision 3). A no-op while the relation is
+        absent, so the credential-free default path and unit tests without the
+        relation are unchanged.
+        """
+        relation = self._cluster_relation()
+        if relation is None:
+            return
+
+        monitored = set(self._monitored_applications())
+        open_incidents = {}
+        for unit_name, entry in self._status_tracker.entries():
+            app = app_of(unit_name)
+            if app not in monitored:
+                continue
+            incident = entry.get("incident") or {}
+            if not incident or incident.get("closed_at") is not None:
+                continue
+            open_incidents[app] = incident_state(unit_name, entry)
+
+        data = relation.data[self.unit]
+        data["state"] = serialize(build_state(self.unit.name, monitored, open_incidents, utc_now_iso()))
+
+        # Drop evidence for applications that no longer have an open incident.
+        for key in list(data.keys()):
+            if key.startswith("evidence:") and key.split(":", 1)[1] not in open_incidents:
+                del data[key]
+
+    def _write_incident_report(self, unit_name, workload, first_seen, message, incident_id, versioned):
+        """Write the report, then publish its bounded projection to peers.
+
+        Publishing is best-effort: a peer-relation failure must never break the
+        incident's own report.
+        """
+        context, path = super()._write_incident_report(unit_name, workload, first_seen, message, incident_id, versioned)
+        try:
+            self._publish_evidence(unit_name, context)
+        except Exception as e:
+            logger.debug("could not publish cluster evidence for %s: %s", unit_name, e)
+        return context, path
+
+    def _publish_evidence(self, unit_name: str, context: dict) -> None:
+        """Publish a unit's bounded evidence digest, only while open and only when changed."""
+        relation = self._cluster_relation()
+        if relation is None:
+            return
+        app = app_of(unit_name)
+        if app not in set(self._monitored_applications()):
+            return
+
+        evidence = bound_evidence(build_evidence(self.unit.name, app, context or {}))
+        data = relation.data[self.unit]
+        key = f"evidence:{app}"
+        existing = data.get(key, "")
+        if existing and deserialize(existing).get("hash") == evidence.get("hash"):
+            return
+        data[key] = serialize(evidence)
+
+    # ------------------------------------------------------------------
+    # Cluster aggregation (leader) and action hooks
+    # ------------------------------------------------------------------
+
+    def _read_cluster_data(self, relation) -> tuple[dict, dict]:
+        """Read peers' published payloads: ``({unit: state}, {(unit, app): evidence})``.
+
+        The leader's own unit databag is included, so its contribution is read
+        the same way as a peer's.
+        """
+        states: dict = {}
+        evidences: dict = {}
+        for unit in list(relation.units) + [self.unit]:
+            data = relation.data[unit]
+            state = deserialize(data.get("state", ""))
+            if state:
+                states[unit.name] = state
+            for key in list(data.keys()):
+                if key.startswith("evidence:"):
+                    evidences[(unit.name, key.split(":", 1)[1])] = deserialize(data.get(key, ""))
+        return states, evidences
+
+    def _app_is_multi_unit(self, app: str) -> bool:
+        """Whether any peer also watches ``app`` (making this a multi-unit app)."""
+        relation = self._cluster_relation()
+        if relation is None:
+            return False
+        for unit in relation.units:
+            state = deserialize(relation.data[unit].get("state", ""))
+            if app in (state.get("monitored_apps") or []):
+                return True
+        return False
+
+    def _published_leader(self) -> str:
+        """The leader unit name published in the application databag, or ''."""
+        relation = self._cluster_relation()
+        if relation is None:
+            return ""
+        return relation.data[self.app].get("leader", "")
+
+    def _aggregate_entries(self) -> dict:
+        """The aggregate entries, keyed by application, read from the application databag.
+
+        Readable by every peer (the leader writes them); a follower uses them only
+        to recognise a leader-owned incident and name the leader.
+        """
+        relation = self._cluster_relation()
+        if relation is None:
+            return {}
+        return deserialize(relation.data[self.app].get("aggregate", "")) or {}
+
+    def _save_aggregate_entries(self, entries: dict) -> None:
+        relation = self._cluster_relation()
+        if relation is None or not self.unit.is_leader():
+            return
+        relation.data[self.app]["aggregate"] = serialize(entries)
+
+    def _collect_app_level_context(self) -> dict:
+        """Application-level evidence for the cluster report, collected lightly.
+
+        Only the charm's config schema/actions/metadata and the principal's live
+        config, not a full unit collection; the leader supplies this once for the
+        whole application (Decision 6).
+        """
+        principal_unit = self._principal_unit_name()
+        if not principal_unit:
+            return {}
+        context = {"charm_config": collect_charm_config(principal_unit)}
+        self._add_principal_controller_details(context)
+        return context
+
+    def _write_cluster_report(self, entry: dict, members: list) -> str:
+        """Render and write the one cluster report; returns its path ('' on failure)."""
+        content = render_cluster_report(entry, members, self._collect_app_level_context())
+        name = f"{(entry.get('incident') or {}).get('id', '')}.md"
+        path = report_path(self.model.config.get("report-dir", ""), name)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(content)
+        except OSError as e:
+            logger.warning("could not write cluster report for %s: %s", entry.get("app"), e)
+            return ""
+        return path
+
+    def _make_cluster_call(self, app: str, entry: dict, members: list, now_iso: str) -> None:
+        """Write the cluster report and make the one automatic call for the entry."""
+        path = self._write_cluster_report(entry, members)
+        entry["report_file"] = os.path.basename(path) if path else ""
+        incident_id = (entry.get("incident") or {}).get("id", "")
+        self._audit(
+            "incident-start",
+            now_iso,
+            unit=self.unit.name,
+            cluster=True,
+            app=app,
+            incident_id=incident_id,
+            workload=entry.get("mode", ""),
+            members=sorted(entry.get("members") or {}),
+        )
+        if path:
+            self._audit(
+                "report-generated",
+                now_iso,
+                unit=self.unit.name,
+                cluster=True,
+                app=app,
+                incident_id=incident_id,
+                report_path=path,
+                reason="open",
+            )
+
+        report_content = ""
+        try:
+            with open(path) as f:
+                report_content = f.read()
+        except OSError:
+            report_content = ""
+
+        suggestion = self._run_mode_logic(report_content, block_on_error=False) if report_content else None
+        if suggestion is not None:
+            incident = Incident.from_dict(entry["incident"]).append_turn(Turn.from_suggestion(suggestion))
+            incident = incident.prune_turns()
+            entry["incident"] = incident.to_dict()
+            turn = incident.turns[-1]
+            usage = turn.usage.to_dict() if turn.usage is not None else None
+            self._audit(
+                "suggestion-generated",
+                now_iso,
+                unit=self.unit.name,
+                cluster=True,
+                app=app,
+                incident_id=incident_id,
+                turn_id=turn.id,
+                usage=usage,
+            )
+        else:
+            if self._last_ai_error:
+                entry["ai_error"] = self._last_ai_error
+        entry["reported"] = True
+
+    def _aggregate(self) -> None:
+        """Leader only: keep one aggregate entry per monitored application and make its call.
+
+        Runs every monitoring cycle; reads whatever the peers have currently
+        published (Decision 3, no wait) and marks stale peers in the report.
+        """
+        relation = self._cluster_relation()
+        if relation is None or not self.unit.is_leader():
+            return
+        now = utc_now()
+        now_iso = now.isoformat()
+        failure_timeout = self.model.config.get("failure-timeout-minutes", 5)
+        states, evidences = self._read_cluster_data(relation)
+        entries = self._aggregate_entries()
+        app_data = relation.data[self.app]
+        if app_data.get("leader", "") != self.unit.name:
+            app_data["leader"] = self.unit.name
+
+        changed = False
+        for app in self._monitored_applications():
+            watchers = {self.unit.name} | {
+                name for name, state in states.items() if app in (state.get("monitored_apps") or [])
+            }
+            members = build_members(app, states, evidences, failure_timeout, now) if len(watchers) >= 2 else []
+            entry = entries.get(app)
+            if not members:
+                if entry and entry.get("closed_at") is None:
+                    entry["closed_at"] = now_iso
+                    entry["updated_at"] = now_iso
+                    entries[app] = entry
+                    changed = True
+                    self._audit(
+                        "incident-closed",
+                        now_iso,
+                        unit=self.unit.name,
+                        cluster=True,
+                        app=app,
+                        incident_id=(entry.get("incident") or {}).get("id", ""),
+                        reason="recovered",
+                        closed_at=now_iso,
+                    )
+                continue
+
+            members_map = member_map(members)
+            mode = mode_for(len(members_map))
+            if entry is None or entry.get("closed_at") is not None:
+                entry = entry_new(app, self.unit.name, members, now_iso)
+                entries[app] = entry
+                self._make_cluster_call(app, entry, members, now_iso)
+                changed = True
+            elif entry.get("members") != members_map or entry.get("mode") != mode:
+                entry["members"] = members_map
+                entry["mode"] = mode
+                entry["updated_at"] = now_iso
+                path = self._write_cluster_report(entry, members)
+                if path:
+                    entry["report_file"] = os.path.basename(path)
+                entries[app] = entry
+                changed = True
+
+        if changed:
+            self._save_aggregate_entries(entries)
+
+    def _auto_suggest_enabled(self, unit_name: str) -> bool:
+        """A multi-unit application's automatic call belongs to the leader (Decision 8)."""
+        return not self._app_is_multi_unit(app_of(unit_name))
+
+    def _leader_redirect(self, unit_name: str, incident: dict):
+        """Redirect a follower's action for a leader-owned incident (Decision 11)."""
+        if not self._app_is_multi_unit(app_of(unit_name)):
+            return None
+        if self.unit.is_leader():
+            return None
+        return self._published_leader() or ""
+
+    def _aggregate_open(self) -> list:
+        if not self.unit.is_leader():
+            return []
+        apps = set(self._monitored_applications())
+        return [e for e in self._aggregate_entries().values() if e.get("closed_at") is None and e.get("app") in apps]
+
+    def _aggregate_lookup(self, incident_id: str):
+        for entry in self._aggregate_entries().values():
+            if (entry.get("incident") or {}).get("id") == incident_id:
+                return entry
+        return None
+
+    def _aggregate_report_content(self, entry: dict) -> str:
+        name = entry.get("report_file") or f"{(entry.get('incident') or {}).get('id', '')}.md"
+        path = report_path(self.model.config.get("report-dir", ""), name)
+        try:
+            with open(path) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _aggregate_save(self, entry: dict) -> None:
+        entries = self._aggregate_entries()
+        entries[entry["app"]] = entry
+        self._save_aggregate_entries(entries)
+
+    def _aggregate_status_records(self) -> list:
+        records = []
+        for entry in self._aggregate_open():
+            incident = entry.get("incident") or {}
+            records.append(
+                {
+                    "unit": entry.get("app", ""),
+                    "cluster": True,
+                    "application": entry.get("app", ""),
+                    "mode": entry.get("mode", ""),
+                    "leader": entry.get("leader", ""),
+                    "members": sorted((entry.get("members") or {}).keys()),
+                    "workload": entry.get("mode", ""),
+                    "incident-id": incident.get("id", ""),
+                    "incident-opened-at": entry.get("opened_at", ""),
+                    "last-reported": entry.get("updated_at", ""),
+                }
+            )
+        return records
+
+    def _aggregate_turns(self, incident_id: str):
+        if not self.unit.is_leader():
+            return None
+        entry = self._aggregate_lookup(incident_id)
+        if entry is None:
+            return None
+        incident = Incident.from_dict(entry.get("incident") or {})
+        return [turn.to_dict() for turn in incident.turns]
+
+    def _aggregate_all_usage(self) -> list:
+        if not self.unit.is_leader():
+            return []
+        usage = []
+        for entry in self._aggregate_entries().values():
+            incident = Incident.from_dict(entry.get("incident") or {})
+            for turn in incident.turns:
+                if turn.usage is None:
+                    continue
+                record = turn.usage.to_dict()
+                record["incident_id"] = incident.id
+                record["timestamp"] = turn.generated_at
+                usage.append(record)
+        return usage
 
     # ------------------------------------------------------------------
     # Diagnostics plan

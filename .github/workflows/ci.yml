@@ -171,7 +171,7 @@ jobs:
         run: pip install -r tests/integration/requirements.txt
 
       - name: Run machine integration suite
-        run: pytest tests/integration/test_machine.py tests/integration/test_flapping.py -v
+        run: pytest tests/integration/test_machine.py tests/integration/test_flapping.py tests/integration/test_cluster.py -v
         env:
           JAIME_TEST_PROVIDER: ${{ vars.JAIME_TEST_PROVIDER }}
           # Optional. When unset, provider-dependent tests skip and the

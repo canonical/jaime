@@ -2,8 +2,8 @@
 
 The principal path (`goal-state`) is covered by test_charm_status.py. These
 tests cover the opt-in controller path added in 4.3: config parsing, the
-credential prerequisite, host/exclusion filtering, and reporting other Jaime
-units on the same machine.
+credential prerequisite, host/exclusion filtering, and the same-machine dedup
+decision that replaced detect-and-report-only in Phase 7.
 """
 
 import unittest.mock as mock
@@ -374,7 +374,13 @@ class TestUpdateStatus:
         fetch.assert_not_called()
         assert isinstance(h.charm.unit.status, BlockedStatus)
 
-    def test_other_jaime_units_reported_in_status(self, tmp_path):
+    def test_other_jaime_units_no_longer_annotate_status(self, tmp_path):
+        """Phase 7 replaces detect-and-report with dedup.
+
+        With no cluster relation there is no lower peer, so a Ready status is
+        left untouched instead of carrying the old "duplicate reports possible"
+        note.
+        """
         h = make_harness(
             tmp_path,
             {
@@ -383,17 +389,14 @@ class TestUpdateStatus:
                 "juju-api-password": "pw",
             },
         )
-        h.charm.unit.status = ActiveStatus("Ready")
+        h.charm.unit.status = ActiveStatus("Ready: monitoring ubuntu")
         with (
             mock.patch.object(JaimeCharm, "_principal_observations", return_value=[]),
             mock.patch.object(JaimeCharm, "_fetch_co_located_statuses", return_value=({}, ["jaime/0"])),
         ):
             h.charm._on_update_status(mock.MagicMock())
         assert isinstance(h.charm.unit.status, ActiveStatus)
-        assert "other Jaime unit" in h.charm.unit.status.message
-        assert "jaime/0" in h.charm.unit.status.message
-        # The monitored set is retained alongside the other-Jaime warning.
-        assert "monitoring ubuntu" in h.charm.unit.status.message
+        assert h.charm.unit.status.message == "Ready: monitoring ubuntu"
 
 
 class TestMonitoredApplications:
