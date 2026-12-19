@@ -272,6 +272,19 @@ def render_report(
     return redact_text("\n".join(lines))
 
 
+def render_app_level_sections(context: dict) -> list[str]:
+    """The application-level report sections alone (charm config, actions, links).
+
+    Used by the cluster report, where the leader supplies the application-level
+    evidence once instead of once per peer (Decision 6). ``context`` needs only
+    the ``charm_config`` and ``juju_config`` keys; missing ones are omitted.
+    """
+    lines: list[str] = []
+    for append_section in (_append_section_charm_config, _append_section_charm_actions, _append_section_charm_metadata):
+        append_section(lines, context)
+    return lines
+
+
 def report_path(report_dir: str, file_name: str) -> str:
     """Path of a report file, falling back to the default report directory."""
     return os.path.join(report_dir or _DEFAULT_REPORT_DIR, file_name)

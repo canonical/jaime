@@ -13,6 +13,7 @@ from ops.hookcmds import goal_state
 from ops.main import main
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, ModelError
 
+from jaime.aggregate import build_members, entry_new, member_map, mode_for, render_cluster_report
 from jaime.cluster import (
     bound_evidence,
     build_evidence,
@@ -21,7 +22,7 @@ from jaime.cluster import (
     incident_state,
     serialize,
 )
-from jaime.collector import collect_context
+from jaime.collector import collect_charm_config, collect_context
 from jaime.controller import (
     ControllerAuthError,
     ControllerError,
@@ -36,9 +37,11 @@ from jaime.diagnostics import (
     validate_diagnostics,
     write_diagnostics_file,
 )
+from jaime.incident import Incident, Turn
 from jaime.names import app_of
 from jaime.principal import StatusTracker
-from jaime.timeutil import utc_now_iso
+from jaime.report import report_path
+from jaime.timeutil import utc_now, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +158,7 @@ class JaimeCharm(CoreMixin, CharmBase):
 
         self._process_units(observations)
         self._publish_cluster_state()
+        self._aggregate()
         if error_status is not None:
             self.unit.status = error_status
             return
@@ -476,6 +480,292 @@ class JaimeCharm(CoreMixin, CharmBase):
         if existing and deserialize(existing).get("hash") == evidence.get("hash"):
             return
         data[key] = serialize(evidence)
+
+    # ------------------------------------------------------------------
+    # Cluster aggregation (leader) and action hooks
+    # ------------------------------------------------------------------
+
+    def _read_cluster_data(self, relation) -> tuple[dict, dict]:
+        """Read peers' published payloads: ``({unit: state}, {(unit, app): evidence})``.
+
+        The leader's own unit databag is included, so its contribution is read
+        the same way as a peer's.
+        """
+        states: dict = {}
+        evidences: dict = {}
+        for unit in list(relation.units) + [self.unit]:
+            data = relation.data[unit]
+            state = deserialize(data.get("state", ""))
+            if state:
+                states[unit.name] = state
+            for key in list(data.keys()):
+                if key.startswith("evidence:"):
+                    evidences[(unit.name, key.split(":", 1)[1])] = deserialize(data.get(key, ""))
+        return states, evidences
+
+    def _app_is_multi_unit(self, app: str) -> bool:
+        """Whether any peer also watches ``app`` (making this a multi-unit app)."""
+        relation = self._cluster_relation()
+        if relation is None:
+            return False
+        for unit in relation.units:
+            state = deserialize(relation.data[unit].get("state", ""))
+            if app in (state.get("monitored_apps") or []):
+                return True
+        return False
+
+    def _published_leader(self) -> str:
+        """The leader unit name published in the application databag, or ''."""
+        relation = self._cluster_relation()
+        if relation is None:
+            return ""
+        return relation.data[self.app].get("leader", "")
+
+    def _aggregate_entries(self) -> dict:
+        """The aggregate entries, keyed by application, read from the application databag.
+
+        Readable by every peer (the leader writes them); a follower uses them only
+        to recognise a leader-owned incident and name the leader.
+        """
+        relation = self._cluster_relation()
+        if relation is None:
+            return {}
+        return deserialize(relation.data[self.app].get("aggregate", "")) or {}
+
+    def _save_aggregate_entries(self, entries: dict) -> None:
+        relation = self._cluster_relation()
+        if relation is None or not self.unit.is_leader():
+            return
+        relation.data[self.app]["aggregate"] = serialize(entries)
+
+    def _collect_app_level_context(self) -> dict:
+        """Application-level evidence for the cluster report, collected lightly.
+
+        Only the charm's config schema/actions/metadata and the principal's live
+        config, not a full unit collection; the leader supplies this once for the
+        whole application (Decision 6).
+        """
+        principal_unit = self._principal_unit_name()
+        if not principal_unit:
+            return {}
+        context = {"charm_config": collect_charm_config(principal_unit)}
+        self._add_principal_controller_details(context)
+        return context
+
+    def _write_cluster_report(self, entry: dict, members: list) -> str:
+        """Render and write the one cluster report; returns its path ('' on failure)."""
+        content = render_cluster_report(entry, members, self._collect_app_level_context())
+        name = f"{(entry.get('incident') or {}).get('id', '')}.md"
+        path = report_path(self.model.config.get("report-dir", ""), name)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(content)
+        except OSError as e:
+            logger.warning("could not write cluster report for %s: %s", entry.get("app"), e)
+            return ""
+        return path
+
+    def _make_cluster_call(self, app: str, entry: dict, members: list, now_iso: str) -> None:
+        """Write the cluster report and make the one automatic call for the entry."""
+        path = self._write_cluster_report(entry, members)
+        entry["report_file"] = os.path.basename(path) if path else ""
+        incident_id = (entry.get("incident") or {}).get("id", "")
+        self._audit(
+            "incident-start",
+            now_iso,
+            unit=self.unit.name,
+            cluster=True,
+            app=app,
+            incident_id=incident_id,
+            workload=entry.get("mode", ""),
+            members=sorted(entry.get("members") or {}),
+        )
+        if path:
+            self._audit(
+                "report-generated",
+                now_iso,
+                unit=self.unit.name,
+                cluster=True,
+                app=app,
+                incident_id=incident_id,
+                report_path=path,
+                reason="open",
+            )
+
+        report_content = ""
+        try:
+            with open(path) as f:
+                report_content = f.read()
+        except OSError:
+            report_content = ""
+
+        suggestion = self._run_mode_logic(report_content, block_on_error=False) if report_content else None
+        if suggestion is not None:
+            incident = Incident.from_dict(entry["incident"]).append_turn(Turn.from_suggestion(suggestion))
+            incident = incident.prune_turns()
+            entry["incident"] = incident.to_dict()
+            turn = incident.turns[-1]
+            usage = turn.usage.to_dict() if turn.usage is not None else None
+            self._audit(
+                "suggestion-generated",
+                now_iso,
+                unit=self.unit.name,
+                cluster=True,
+                app=app,
+                incident_id=incident_id,
+                turn_id=turn.id,
+                usage=usage,
+            )
+        else:
+            if self._last_ai_error:
+                entry["ai_error"] = self._last_ai_error
+        entry["reported"] = True
+
+    def _aggregate(self) -> None:
+        """Leader only: keep one aggregate entry per monitored application and make its call.
+
+        Runs every monitoring cycle; reads whatever the peers have currently
+        published (Decision 3, no wait) and marks stale peers in the report.
+        """
+        relation = self._cluster_relation()
+        if relation is None or not self.unit.is_leader():
+            return
+        now = utc_now()
+        now_iso = now.isoformat()
+        failure_timeout = self.model.config.get("failure-timeout-minutes", 5)
+        states, evidences = self._read_cluster_data(relation)
+        entries = self._aggregate_entries()
+        app_data = relation.data[self.app]
+        if app_data.get("leader", "") != self.unit.name:
+            app_data["leader"] = self.unit.name
+
+        changed = False
+        for app in self._monitored_applications():
+            watchers = {self.unit.name} | {
+                name for name, state in states.items() if app in (state.get("monitored_apps") or [])
+            }
+            members = build_members(app, states, evidences, failure_timeout, now) if len(watchers) >= 2 else []
+            entry = entries.get(app)
+            if not members:
+                if entry and entry.get("closed_at") is None:
+                    entry["closed_at"] = now_iso
+                    entry["updated_at"] = now_iso
+                    entries[app] = entry
+                    changed = True
+                    self._audit(
+                        "incident-closed",
+                        now_iso,
+                        unit=self.unit.name,
+                        cluster=True,
+                        app=app,
+                        incident_id=(entry.get("incident") or {}).get("id", ""),
+                        reason="recovered",
+                        closed_at=now_iso,
+                    )
+                continue
+
+            members_map = member_map(members)
+            mode = mode_for(len(members_map))
+            if entry is None or entry.get("closed_at") is not None:
+                entry = entry_new(app, self.unit.name, members, now_iso)
+                entries[app] = entry
+                self._make_cluster_call(app, entry, members, now_iso)
+                changed = True
+            elif entry.get("members") != members_map or entry.get("mode") != mode:
+                entry["members"] = members_map
+                entry["mode"] = mode
+                entry["updated_at"] = now_iso
+                path = self._write_cluster_report(entry, members)
+                if path:
+                    entry["report_file"] = os.path.basename(path)
+                entries[app] = entry
+                changed = True
+
+        if changed:
+            self._save_aggregate_entries(entries)
+
+    def _auto_suggest_enabled(self, unit_name: str) -> bool:
+        """A multi-unit application's automatic call belongs to the leader (Decision 8)."""
+        return not self._app_is_multi_unit(app_of(unit_name))
+
+    def _leader_redirect(self, unit_name: str, incident: dict):
+        """Redirect a follower's action for a leader-owned incident (Decision 11)."""
+        if not self._app_is_multi_unit(app_of(unit_name)):
+            return None
+        if self.unit.is_leader():
+            return None
+        return self._published_leader() or ""
+
+    def _aggregate_open(self) -> list:
+        if not self.unit.is_leader():
+            return []
+        apps = set(self._monitored_applications())
+        return [e for e in self._aggregate_entries().values() if e.get("closed_at") is None and e.get("app") in apps]
+
+    def _aggregate_lookup(self, incident_id: str):
+        for entry in self._aggregate_entries().values():
+            if (entry.get("incident") or {}).get("id") == incident_id:
+                return entry
+        return None
+
+    def _aggregate_report_content(self, entry: dict) -> str:
+        name = entry.get("report_file") or f"{(entry.get('incident') or {}).get('id', '')}.md"
+        path = report_path(self.model.config.get("report-dir", ""), name)
+        try:
+            with open(path) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _aggregate_save(self, entry: dict) -> None:
+        entries = self._aggregate_entries()
+        entries[entry["app"]] = entry
+        self._save_aggregate_entries(entries)
+
+    def _aggregate_status_records(self) -> list:
+        records = []
+        for entry in self._aggregate_open():
+            incident = entry.get("incident") or {}
+            records.append(
+                {
+                    "unit": entry.get("app", ""),
+                    "cluster": True,
+                    "application": entry.get("app", ""),
+                    "mode": entry.get("mode", ""),
+                    "leader": entry.get("leader", ""),
+                    "members": sorted((entry.get("members") or {}).keys()),
+                    "workload": entry.get("mode", ""),
+                    "incident-id": incident.get("id", ""),
+                    "incident-opened-at": entry.get("opened_at", ""),
+                    "last-reported": entry.get("updated_at", ""),
+                }
+            )
+        return records
+
+    def _aggregate_turns(self, incident_id: str):
+        if not self.unit.is_leader():
+            return None
+        entry = self._aggregate_lookup(incident_id)
+        if entry is None:
+            return None
+        incident = Incident.from_dict(entry.get("incident") or {})
+        return [turn.to_dict() for turn in incident.turns]
+
+    def _aggregate_all_usage(self) -> list:
+        if not self.unit.is_leader():
+            return []
+        usage = []
+        for entry in self._aggregate_entries().values():
+            incident = Incident.from_dict(entry.get("incident") or {})
+            for turn in incident.turns:
+                if turn.usage is None:
+                    continue
+                record = turn.usage.to_dict()
+                record["incident_id"] = incident.id
+                record["timestamp"] = turn.generated_at
+                usage.append(record)
+        return usage
 
     # ------------------------------------------------------------------
     # Diagnostics plan

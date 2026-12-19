@@ -1,7 +1,7 @@
 # Proposal: Clustered operation for machine charms
 
 Type: feature
-Status: proposed
+Status: done
 
 Tracks `TASKS.md` 7. Self-contained: it does **not** depend on `TASKS.md` 6.1
 (the prompt budget and compaction projection). That projection is built from a
