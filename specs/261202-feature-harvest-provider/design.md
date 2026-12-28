@@ -160,6 +160,16 @@ Each incident maps to one Harvest conversation thread via
 collide across incidents or API keys and an operator can inspect the full
 incident thread in the Harvest UI.
 
+`tracking_id` is an optional client-supplied request field, not a read-only
+server id: Harvest persists the supplied value as the thread key and echoes it
+in the response, and reuses the thread on later calls with the same key. When
+Jaime omits it, Harvest generates `trk_<uuid>` and returns it (the `trk_...`
+value in the review example is this omitted case). `conversation_id` is always
+server-generated and informational to Jaime. `include_history` is unrelated: it
+only adds a `history` array to the response and does not skip loading prior turns
+into the agent. The full contract, including its error table and `tracking_id`
+lifecycle, is recorded in `api-contract.md`.
+
 How context is split between Jaime and Harvest:
 
 - **Initial suggestion (`run_suggest`) and `get-suggestion`:** prompt is
@@ -321,6 +331,17 @@ Set `_generate_timeout_seconds = 600` on `HarvestProvider` (matching
 `/v1/chat` call is synchronous and runs a multi-turn tool-using agent loop that
 Harvest's own documentation notes can take a minute or more.
 
+The socket timeout only bounds Jaime's connection to `harvest-url`. It does not
+override a reverse proxy in front of Harvest: the hosted deployment behind
+Cloudflare returns `524` after its default ~100-second origin timeout, well
+before Jaime's 600 seconds. This is a deployment limitation, not an auth problem
+(a bad key returns a fast `401`), and it affects Jaime's long code-crawl
+diagnoses in particular. When Harvest finishes the run server-side after a
+`524`, Jaime cannot tell and does not retry, so a manual retry may duplicate
+work. See the deployment caveat in `api-contract.md`; until Harvest ships
+streaming or async retrieval, operators should target the origin directly or
+raise Cloudflare's origin timeout.
+
 ## Bounds and safety
 
 - **No remote command execution (observe/report boundary preserved).** Harvest's
@@ -360,6 +381,7 @@ Harvest's own documentation notes can take a minute or more.
 | Invalid or revoked `hk_live_` key (`401`) | `check()` returns `Harvest API HTTP 401: ...`; `config-changed` or `get-suggestion` blocks the unit; `ask` fails the action without blocking |
 | Harvest reachable, probe thread absent (`404` on `check()`) | Treated as healthy (`None`) and cached in `CheckCache` |
 | Harvest returns `500` (`query failed` / DB failure) or `503` | `generate()` logs and raises `HTTPError`; incident report stays on disk; unit records AI error (or `ask` fails cleanly) |
+| Harvest returns `524` after a long run (Cloudflare origin timeout) | `generate()` logs and raises `HTTPError`; the run may still have completed server-side; report and evidence stay on disk and the AI error is audited; no automatic retry, so a manual retry may duplicate work |
 | Harvest returns empty or missing `response` | `generate()` raises `RuntimeError("Harvest returned empty response")` |
 | `harvest-url` has trailing `/` or subpath `/harvest/` | Normalised with `.rstrip("/")`; requests hit `<base>/v1/chat` |
 | `cost_microusd` is `0` or absent | `UsageMetadata.cost_usd` is `None` |
@@ -375,7 +397,8 @@ Harvest's own documentation notes can take a minute or more.
 ## Non-goals
 
 - Changes to the `canonical/harvest` codebase in this feature.
-- Streaming SSE responses from Harvest (`/v1/chat` is synchronous JSON).
+- Streaming SSE responses from Harvest (`/v1/chat` is synchronous JSON today;
+  Harvest plans streaming or async retrieval for long runs).
 - Sending Juju `Idempotency-Key` headers (Jaime does not automatically retry
   failed `POST /v1/chat` calls within a hook).
 - Synchronising `juju run jaime/0 reset` with conversation deletion in Harvest.
@@ -395,7 +418,14 @@ Harvest's own documentation notes can take a minute or more.
    introduces stable model aliases), Jaime can forward a non-empty `model`
    option directly (or add an optional `harvest-provider-id` config key) and
    re-enable model-change cache invalidation when `model` is set.
-3. **Optional stateless / per-turn history control on `/v1/chat`.** If Harvest
-   adds a request flag to skip loading prior messages while still grouping turns
-   under `tracking_id` (or pins the initial message against compaction), Jaime
-   could avoid sending repeated report copies on long `ask` threads.
+3. **Optional stateless / per-turn history control on `/v1/chat`.** The existing
+   `include_history` field only adds a `history` array to the response; Harvest
+   still loads prior messages for the agent, so it is not this control. If
+   Harvest adds a request flag to skip loading prior messages while still
+   grouping turns under `tracking_id` (or pins the initial message against
+   compaction), Jaime could avoid sending repeated report copies on long `ask`
+   threads.
+4. **Streaming or async `POST /v1/chat`.** Once Harvest ships its preferred
+   streaming response (or a fast `200`/`201` with a `tracking_id` to poll),
+   `HarvestProvider` can avoid Cloudflare's ~100-second `524` on long code-crawl
+   diagnoses without targeting the origin directly.
