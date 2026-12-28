@@ -59,6 +59,11 @@ actions behave exactly as before.
 
 ## Limitations
 
+- Clustering needs no controller credentials: it uses the `cluster` peer
+  relation only, and each unit already publishes the applications it monitors
+  (its principal) with `watch-applications` left empty. `watch-applications`
+  and `juju-api-user`/`juju-api-password` are needed only for co-located
+  monitoring (4.3) and the same-machine deduplication below.
 - The acting leader must itself be watching the application. If the Juju
   application leader is watching a different application, no unit aggregates for
   that one this cycle. In the usual subordinate topology every unit of the

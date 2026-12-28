@@ -85,6 +85,16 @@ class ActionsMixin:
             return None
         return self._redirect_message(verb, action, app_of(unit_name), (incident.get("id") or "")[:8], leader, params)
 
+    def _single_open_aggregate(self):
+        """The leader's single open aggregate entry, or None when there are none or several.
+
+        The leader answers ``get-suggestion``/``ask``/``list-suggestions`` for an
+        aggregate incident without an explicit id (Decision 8), so the three
+        actions resolve the same target the same way.
+        """
+        aggregates = self._aggregate_open()
+        return aggregates[0] if len(aggregates) == 1 else None
+
     def _on_action_show_status(self, event):
         """Return the current monitoring state for every monitored unit.
 
@@ -157,9 +167,9 @@ class ActionsMixin:
 
         # On the leader, an open aggregate entry takes precedence: that is where
         # a multi-unit application's one call and its suggestion live.
-        aggregates = self._aggregate_open()
-        if len(aggregates) == 1:
-            self._serve_aggregate_suggestion(event, aggregates[0], additional_context, force, context_hash)
+        aggregate = self._single_open_aggregate()
+        if aggregate is not None:
+            self._serve_aggregate_suggestion(event, aggregate, additional_context, force, context_hash)
             return
 
         open_incidents = self._status_tracker.incidents()
@@ -366,6 +376,13 @@ class ActionsMixin:
                 self._ask_aggregate(event, entry, question)
                 return
 
+        # Without an explicit id, the leader answers for its open aggregate entry.
+        if not incident_id:
+            aggregate = self._single_open_aggregate()
+            if aggregate is not None:
+                self._ask_aggregate(event, aggregate, question)
+                return
+
         # An explicit id may name a closed incident (follow-up after recovery);
         # without one, the question goes to the single open incident.
         matches = [(unit_name, inc) for unit_name, _entry, inc in self._status_tracker.incidents(incident_id)]
@@ -512,6 +529,22 @@ class ActionsMixin:
                         "generated_at": turn.get("generated_at", ""),
                         "report_file": turn.get("report_file") or f"{inc['id']}.md",
                         "description": turn.get("description", ""),
+                    }
+                )
+
+        # The leader also lists its open aggregate entries (leader-only view).
+        for entry in self._aggregate_open():
+            incident = Incident.from_dict(entry.get("incident") or {})
+            for turn in incident.turns:
+                records.append(
+                    {
+                        "incident_id": incident.id,
+                        "unit": "cluster",
+                        "turn_id": turn.id,
+                        "question": turn.question,
+                        "generated_at": turn.generated_at,
+                        "report_file": turn.report_file,
+                        "description": turn.description,
                     }
                 )
         event.set_results({"result": json.dumps(records)})

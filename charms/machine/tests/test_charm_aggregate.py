@@ -15,7 +15,6 @@ _DEFAULT_CONFIG = {
     "watch-statuses": "error,blocked",
     "failure-timeout-minutes": 5,
     "cooldown-minutes": 30,
-    "watch-applications": "*",
 }
 
 
@@ -237,6 +236,51 @@ class TestActionHooks:
         follower.update_relation_data(1, "jaime", {"aggregate": json.dumps(entries_of(h))})
         assert follower.charm._aggregate_status_records() == []
         assert follower.charm._aggregate_turns(incident_id) is None
+
+
+class TestAggregateActionTargeting:
+    """The leader's no-id ask/get-suggestion/list-suggestions use the aggregate entry."""
+
+    def _leader_with_aggregate(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        seed_incident(h, "postgresql/0", "a")
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        h.charm._publish_cluster_state()
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            h.charm._aggregate()
+        return h, entries_of(h)["postgresql"]["incident"]["id"]
+
+    def test_ask_without_id_targets_aggregate(self, tmp_path):
+        h, aggregate_id = self._leader_with_aggregate(tmp_path)
+        h.update_config({"mode": "suggest"})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            out = h.run_action("ask", params={"question": "why"})
+        assert out.results["incident-id"] == aggregate_id
+
+    def test_get_suggestion_without_id_targets_aggregate(self, tmp_path):
+        h, aggregate_id = self._leader_with_aggregate(tmp_path)
+        h.update_config({"mode": "suggest"})
+        out = h.run_action("get-suggestion")
+        assert out.results["incident-id"] == aggregate_id
+
+    def test_list_suggestions_without_id_includes_aggregate(self, tmp_path):
+        h, _aggregate_id = self._leader_with_aggregate(tmp_path)
+        out = h.run_action("list-suggestions")
+        records = json.loads(out.results["result"])
+        assert any(record["unit"] == "cluster" for record in records)
+
+    def test_ask_with_per_unit_id_still_targets_the_unit(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        seed_incident(h, "postgresql/0", "unit-xyz")
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        h.charm._publish_cluster_state()
+        report_dir = tmp_path / "reports"
+        report_dir.mkdir(exist_ok=True)
+        (report_dir / "unit-xyz.md").write_text("report body")
+        h.update_config({"mode": "suggest"})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            out = h.run_action("ask", params={"question": "why", "incident-id": "unit-xyz"})
+        assert out.results["incident-id"] == "unit-xyz"
 
 
 class TestActions:
