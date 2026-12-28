@@ -71,13 +71,14 @@ def cluster_records(juju, unit: str) -> list[dict]:
 
 def _relation_value(juju, unit: str, key: str) -> str:
     """Read one value from a unit's own side of the ``cluster`` peer relation."""
-    relation_ids = juju.exec("relation-ids", "cluster", unit=unit).strip()
-    ids = [line.strip() for line in relation_ids.splitlines() if line.strip()]
-    assert ids, "no cluster relation id"
+    ids = juju.exec("relation-ids", "cluster", unit=unit).stdout
+    relation_ids = [line.strip() for line in ids.splitlines() if line.strip()]
+    assert relation_ids, "no cluster relation id"
     try:
-        return juju.exec("relation-get", "-r", ids[0], key, unit, unit=unit)
-    except jubilant.CLIError:
+        task = juju.exec("relation-get", "-r", relation_ids[0], key, unit, unit=unit)
+    except jubilant.TaskError:
         return ""
+    return task.stdout
 
 
 class TestClusterIncident:
