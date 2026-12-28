@@ -79,11 +79,25 @@ class ActionsMixin:
         )
 
     def _per_unit_redirect(self, action, verb, unit_name, incident, params="") -> str | None:
-        """Rejection message when a per-unit incident is leader-owned by another unit."""
+        """Rejection message when a per-unit incident is leader-owned by another unit.
+
+        The leader looks incidents up by aggregate id, not by a follower's
+        per-unit id, so the printed command targets the aggregate incident the
+        member belongs to, resolved from the shared member map. The prose names
+        its short id; without an aggregate the id is omitted and the leader
+        resolves its single open aggregate.
+        """
         leader = self._leader_redirect(unit_name, incident)
         if leader is None:
             return None
-        return self._redirect_message(verb, action, app_of(unit_name), (incident.get("id") or "")[:8], leader, params)
+        per_unit_id = incident.get("id") or ""
+        aggregate_id = self._aggregate_id_for_member(per_unit_id)
+        short_id = (aggregate_id or per_unit_id)[:8]
+        if action == "list-suggestions":
+            params = f"incident-id={aggregate_id}" if aggregate_id else ""
+        elif action == "ask" and aggregate_id:
+            params = f"incident-id={aggregate_id} {params}".strip()
+        return self._redirect_message(verb, action, app_of(unit_name), short_id, leader, params)
 
     def _single_open_aggregate(self):
         """The leader's single open aggregate entry, or None when there are none or several.
@@ -234,7 +248,7 @@ class ActionsMixin:
     def _serve_aggregate_suggestion(self, event, entry, additional_context, force, context_hash):
         """Serve ``get-suggestion`` from an aggregate entry (leader only)."""
         incident = Incident.from_dict(entry.get("incident") or {})
-        cached = None if force else next((turn for turn in reversed(incident.turns) if not turn.question), None)
+        cached = None if force else self._aggregate_cached_suggestion(incident, additional_context, context_hash)
         if cached is not None:
             event.set_results(
                 {
@@ -270,6 +284,8 @@ class ActionsMixin:
         incident = incident.append_turn(Turn.from_suggestion(suggestion)).prune_turns()
         entry["incident"] = incident.to_dict()
         self._aggregate_save(entry)
+        turn = incident.turns[-1]
+        self._audit_aggregate_turn(entry, turn)
         results = {
             "incident-id": incident.id,
             "description": suggestion.description,
@@ -280,6 +296,51 @@ class ActionsMixin:
         }
         results.update(self._usage_results(suggestion.usage))
         event.set_results(results)
+
+    def _aggregate_cached_suggestion(self, incident, additional_context: str, context_hash: str):
+        """The aggregate one-shot turn if it still answers this request.
+
+        The same compatibility rules as ``_cached_suggestion``: a stored model
+        that no longer matches, or a different ``additional-context``, makes the
+        stored answer stale, so the leader regenerates instead of returning it.
+        """
+        turn = next((t for t in reversed(incident.turns) if not t.question), None)
+        if turn is None:
+            return None
+        current_provider = self.model.config.get("provider", "none")
+        current_model = self.model.config.get("model", "") or self._default_model(current_provider)
+        stored_model = turn.usage.model if turn.usage is not None else ""
+        if stored_model and stored_model != current_model:
+            logger.info(
+                "model changed from '%s' to '%s' - regenerating aggregate suggestion", stored_model, current_model
+            )
+            return None
+        if additional_context and context_hash != turn.context_hash:
+            logger.info("additional-context hash differs - regenerating aggregate suggestion")
+            return None
+        return turn
+
+    def _audit_aggregate_turn(self, entry: dict, turn, question: str = "") -> None:
+        """Record an appended aggregate turn in the JSONL audit log.
+
+        The initial automatic call is audited by the charm; this covers turns
+        appended later by ``ask`` and ``get-suggestion`` on the leader, so an
+        aggregate conversation is auditable after pruning, like per-unit turns.
+        """
+        extra = {"usage": turn.usage.to_dict()} if turn.usage is not None else {}
+        self._audit(
+            "suggestion-generated",
+            utc_now_iso(),
+            unit=self.unit.name,
+            cluster=True,
+            app=entry.get("app", ""),
+            incident_id=(entry.get("incident") or {}).get("id", ""),
+            turn_id=turn.id,
+            question=question,
+            commands=list(turn.commands),
+            report_file=turn.report_file or "",
+            **extra,
+        )
 
     def _cached_suggestion(self, inc: dict, additional_context: str, context_hash: str) -> dict | None:
         """The stored one-shot suggestion if it still answers this request.
@@ -465,6 +526,7 @@ class ActionsMixin:
         entry["incident"] = incident.to_dict()
         self._aggregate_save(entry)
         turn = incident.turns[-1]
+        self._audit_aggregate_turn(entry, turn, question=question)
         results = {
             "incident-id": incident.id,
             "turn-id": turn.id,
@@ -491,7 +553,7 @@ class ActionsMixin:
                             entry.get("app", ""),
                             incident_id[:8],
                             entry.get("leader", ""),
-                            f"incident-id={incident_id[:8]}",
+                            f"incident-id={incident_id}",
                         )
                     )
                     return
@@ -532,21 +594,24 @@ class ActionsMixin:
                     }
                 )
 
-        # The leader also lists its open aggregate entries (leader-only view).
-        for entry in self._aggregate_open():
-            incident = Incident.from_dict(entry.get("incident") or {})
-            for turn in incident.turns:
-                records.append(
-                    {
-                        "incident_id": incident.id,
-                        "unit": "cluster",
-                        "turn_id": turn.id,
-                        "question": turn.question,
-                        "generated_at": turn.generated_at,
-                        "report_file": turn.report_file,
-                        "description": turn.description,
-                    }
-                )
+        # The leader also lists its open aggregate entries (leader-only view), but
+        # only when the caller did not ask for a specific incident: with an id the
+        # caller wants that incident alone, not the aggregate conversations too.
+        if not incident_id:
+            for entry in self._aggregate_open():
+                incident = Incident.from_dict(entry.get("incident") or {})
+                for turn in incident.turns:
+                    records.append(
+                        {
+                            "incident_id": incident.id,
+                            "unit": "cluster",
+                            "turn_id": turn.id,
+                            "question": turn.question,
+                            "generated_at": turn.generated_at,
+                            "report_file": turn.report_file,
+                            "description": turn.description,
+                        }
+                    )
         event.set_results({"result": json.dumps(records)})
 
     def _on_action_generate_report(self, event):

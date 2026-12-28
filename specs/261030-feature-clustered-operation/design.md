@@ -155,6 +155,13 @@ independently from data each already has in the peer relation (their own unit
 names, and the co-located-unit resolution each already performs for 4.3) — no
 election round-trip is needed.
 
+A unit that stands down also **retires** any incident already open for a
+co-located unit it no longer acts for: filtering the observation stops new
+incidents, but one opened before the relation formed, or before a lower-named
+peer appeared, would otherwise stay open in the tracker and keep being published
+as a fresh member. Closing it keeps the leader's member set correct; if the unit
+is still unhealthy when this unit resumes acting, a new incident opens then.
+
 Rejected:
 
 - **An explicit election protocol (claim/ack over the relation).** Adds a
@@ -289,6 +296,14 @@ Juju leader is not watching the application, no automatic call is made for it
 that cycle. Followers still do not call, so the application waits for the leader
 to watch it rather than falling back to N per-unit calls.
 
+While a peer on the relation has not published its `state` yet, its membership is
+**unknown**, so a unit does not make a per-unit automatic call: the peer's later
+publication could make the application multi-unit and give it an aggregate call
+for the same episode, a second call. Once a peer has published, only its actual
+`monitored_apps` count, so a peer watching a different application does not keep
+deferring this one. A peer that never publishes therefore keeps the per-unit call
+deferred (an accepted consequence, like the leader-scope gap above).
+
 Rejected:
 
 - **Keep per-unit automatic calls and add a cluster call.** Produces N+1 calls
@@ -364,8 +379,15 @@ Re-run on the leader: juju run <leader-unit> <action> [params]
 | `action` | `<verb>` | `[params]` |
 | --- | --- | --- |
 | `get-suggestion` | `get a suggestion` | none |
-| `ask` | `answer` | `question="..."` (the operator's question, if any) |
-| `list-suggestions` | `list suggestions` | `incident-id=<short-id>` |
+| `ask` | `answer` | `incident-id=<aggregate-id> question="..."` (the operator's question, if any) |
+| `list-suggestions` | `list suggestions` | `incident-id=<aggregate-id>` |
+
+The printed `incident-id` is the leader's **aggregate** incident id, full, taken
+from the shared member map (`members: {jaime_unit: per_unit_incident_id}`), not
+the follower's per-unit incident id: the leader resolves incidents by aggregate
+id and cannot look up a follower's own id. When no aggregate id has been
+published yet the id is omitted and the leader resolves its single open
+aggregate. The prose still names the incident's short id.
 
 The ownership check runs **before** the suggestion-cache lookup, so a follower
 never returns a cached suggestion.

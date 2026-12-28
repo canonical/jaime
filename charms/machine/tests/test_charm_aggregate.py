@@ -185,6 +185,35 @@ class TestAggregation:
         assert run.call_count == 0
         assert entries_of(h2)["postgresql"]["incident"]["id"] == original_id
 
+    def test_new_leader_takes_ownership_and_rebuilds_report(self, tmp_path):
+        """An inherited entry naming the old leader is adopted; its report is rebuilt."""
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        seed_incident(h, "postgresql/0", "a")
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        h.charm._publish_cluster_state()
+        stale = {
+            "postgresql": {
+                "app": "postgresql",
+                "mode": "cluster",
+                "leader": "jaime/9",
+                "members": {"jaime/0": "a"},
+                "incident": {"id": "agg-1", "opened_at": "x"},
+                "report_file": "agg-1.md",
+                "closed_at": None,
+                "reported": True,
+            }
+        }
+        h.update_relation_data(rel, "jaime", {"aggregate": json.dumps(stale)})
+
+        with mock.patch.object(JaimeCharm, "_run_mode_logic") as run:
+            h.charm._aggregate()
+
+        entry = entries_of(h)["postgresql"]
+        assert entry["leader"] == "jaime/0"
+        assert entry["incident"]["id"] == "agg-1"
+        assert run.call_count == 0
+        assert (tmp_path / "reports" / "agg-1.md").exists()
+
 
 class TestActionHooks:
     def test_auto_suggest_disabled_for_multi_unit(self, tmp_path):
@@ -194,6 +223,15 @@ class TestActionHooks:
 
     def test_auto_suggest_enabled_single_unit(self, tmp_path):
         h, _rel = make_harness(tmp_path, peers=[], leader=True)
+        assert h.charm._auto_suggest_enabled("postgresql/0") is True
+
+    def test_auto_suggest_deferred_until_peer_publishes(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        # The peer is on the relation but has not published its state yet, so
+        # the per-unit automatic call is deferred rather than risking a second
+        # call once the peer's membership is known.
+        assert h.charm._auto_suggest_enabled("postgresql/0") is False
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1", apps=("redis",)))
         assert h.charm._auto_suggest_enabled("postgresql/0") is True
 
     def test_leader_redirect_names_leader(self, tmp_path):
@@ -210,6 +248,22 @@ class TestActionHooks:
         h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
         set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
         assert h.charm._leader_redirect("postgresql/0", {"id": "x"}) is None
+
+    def test_follower_retry_targets_aggregate_id(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=False)
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        entry = {
+            "app": "postgresql",
+            "mode": "single",
+            "leader": "jaime/1",
+            "members": {"jaime/0": "a"},
+            "incident": {"id": "agg-uuid-0001", "opened_at": "x"},
+            "closed_at": None,
+        }
+        h.update_relation_data(rel, "jaime", {"leader": "jaime/1", "aggregate": json.dumps({"postgresql": entry})})
+        message = h.charm._per_unit_redirect("list-suggestions", "list suggestions", "postgresql/0", {"id": "a"})
+        assert "incident-id=agg-uuid-0001" in message
+        assert "juju run jaime/1 list-suggestions" in message
 
     def test_leader_redirect_fallback_when_unpublished(self, tmp_path):
         h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=False)
@@ -282,6 +336,33 @@ class TestAggregateActionTargeting:
             out = h.run_action("ask", params={"question": "why", "incident-id": "unit-xyz"})
         assert out.results["incident-id"] == "unit-xyz"
 
+    def test_list_suggestions_with_per_unit_id_excludes_aggregate(self, tmp_path):
+        h, _aggregate_id = self._leader_with_aggregate(tmp_path)
+        # Give the per-unit incident a turn so the filter is observable.
+        incident = h.charm._status_tracker._state["postgresql/0"]["incident"]
+        incident["turns"] = [{"id": 1, "question": "", "description": "unit answer", "generated_at": "x"}]
+        out = h.run_action("list-suggestions", params={"incident-id": "a"})
+        records = json.loads(out.results["result"])
+        assert [record["unit"] for record in records] == ["postgresql/0"]
+
+    def test_aggregate_get_suggestion_regenerates_on_new_context(self, tmp_path):
+        h, _aggregate_id = self._leader_with_aggregate(tmp_path)
+        h.update_config({"mode": "suggest"})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()) as run:
+            out = h.run_action("get-suggestion", params={"additional-context": "fresh context"})
+        assert run.call_count == 1
+        assert out.results["cached"] == "false"
+
+    def test_aggregate_ask_is_audited(self, tmp_path):
+        h, aggregate_id = self._leader_with_aggregate(tmp_path)
+        h.update_config({"mode": "suggest"})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            h.run_action("ask", params={"question": "why"})
+        events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+        audited = [e for e in events if e.get("event") == "suggestion-generated" and e.get("cluster")]
+        assert audited[-1]["question"] == "why"
+        assert audited[-1]["incident_id"] == aggregate_id
+
 
 class TestActions:
     def test_show_status_includes_aggregate_on_leader(self, tmp_path):
@@ -312,3 +393,35 @@ class TestActions:
         h.update_config({"mode": "suggest"})
         with pytest.raises(ActionFailed):
             h.run_action("get-suggestion")
+
+
+class TestAppLevelContext:
+    """The cluster report's application-level evidence follows the aggregate app."""
+
+    def test_uses_monitored_app_local_unit(self, tmp_path):
+        h, _rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        members = [
+            {"jaime_unit": "jaime/0", "monitored_unit": "redis/0"},
+            {"jaime_unit": "jaime/1", "monitored_unit": "redis/1"},
+        ]
+        with mock.patch("charm.collect_charm_config", return_value={"config_yaml": "options: {}"}) as collect:
+            context = h.charm._collect_app_level_context("redis", members)
+        assert context["charm_config"] == {"config_yaml": "options: {}"}
+        assert collect.call_args_list[0].args[0] == "redis/0"
+
+    def test_uses_principal_unit_for_principal_app(self, tmp_path):
+        h, _rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        with (
+            mock.patch.object(JaimeCharm, "_principal_unit_name", return_value="postgresql/0"),
+            mock.patch("charm.collect_charm_config", return_value={"config_yaml": "x"}) as collect,
+        ):
+            h.charm._collect_app_level_context("postgresql", [])
+        assert collect.call_args_list[0].args[0] == "postgresql/0"
+
+    def test_no_local_unit_omits_app_level(self, tmp_path):
+        h, _rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        with mock.patch("charm.collect_charm_config", return_value={}):
+            context = h.charm._collect_app_level_context(
+                "redis", [{"jaime_unit": "jaime/1", "monitored_unit": "redis/1"}]
+            )
+        assert context == {}

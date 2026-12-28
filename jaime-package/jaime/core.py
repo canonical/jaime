@@ -187,6 +187,10 @@ class CoreMixin(ActionsMixin):
         """The aggregate entry with this incident id, or None."""
         return None
 
+    def _aggregate_id_for_member(self, per_unit_incident_id: str) -> str:
+        """The aggregate incident id a per-unit incident belongs to; '' by default."""
+        return ""
+
     def _aggregate_report_content(self, entry: dict) -> str:
         """The stored cluster report for an aggregate entry, or ''."""
         return ""

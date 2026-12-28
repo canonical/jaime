@@ -157,3 +157,34 @@ class TestStandDown:
     def test_non_peer_colocated_unit_ignored(self, tmp_path):
         h, _ = make_harness(tmp_path, peers=["jaime/1"])
         assert h.charm._same_machine_dedup(["other/9"]) is None
+
+    def test_retire_stood_down_closes_and_unpublishes(self, tmp_path):
+        h, _ = make_harness(tmp_path)
+        h.charm._status_tracker._state = {
+            "redis/0": {
+                "status": "error",
+                "since": "2026-12-17T10:00:00+00:00",
+                "unhealthy_since": "2026-12-17T09:00:00+00:00",
+                "message": "",
+                "incident": {"id": "inc-9", "opened_at": "2026-12-17T10:00:00+00:00"},
+            }
+        }
+        h.charm._retire_stood_down({"redis/0"})
+        assert not h.charm._status_tracker.has_open_incident("redis/0")
+        h.charm._publish_cluster_state()
+        state = json.loads(_cluster_data(h)["state"])
+        assert "redis" not in state["open_incidents"]
+
+    def test_retire_stood_down_leaves_others_open(self, tmp_path):
+        h, _ = make_harness(tmp_path)
+        h.charm._status_tracker._state = {
+            "postgresql/0": {
+                "status": "error",
+                "since": "2026-12-17T10:00:00+00:00",
+                "unhealthy_since": "2026-12-17T09:00:00+00:00",
+                "message": "",
+                "incident": {"id": "inc-1", "opened_at": "2026-12-17T10:00:00+00:00"},
+            }
+        }
+        h.charm._retire_stood_down({"redis/0"})
+        assert h.charm._status_tracker.has_open_incident("postgresql/0")

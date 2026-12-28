@@ -108,6 +108,20 @@ class TestBuildEvidence:
         assert "abcdefghijklmnop" not in blob
         assert "[REDACTED]" in blob
 
+    def test_multiline_secret_redacted_across_lines(self):
+        # The collector stores health-command stdout as one string and the
+        # payload splits it into lines; a PEM block must still be caught as a
+        # whole, or its body would reach the peer databag unredacted.
+        key = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----"
+        context = _context()
+        context["plan_results"]["health_commands"] = {
+            "type": "plan",
+            "items": [{"command": "cat key", "returncode": 0, "stdout": key, "stderr": ""}],
+        }
+        blob = serialize(bound_evidence(build_evidence("jaime/0", "nova", context)))
+        assert "MIIEvQIBADANBgkq" not in blob
+        assert "[REDACTED]" in blob
+
     def test_empty_context_is_safe(self):
         assert build_evidence("jaime/0", "nova", {})["version"] == PAYLOAD_VERSION
 
@@ -150,6 +164,19 @@ class TestBoundEvidence:
     def test_never_exceeds_hard_ceiling(self):
         evidence = bound_evidence(build_evidence("jaime/0", "nova", self._huge_context()))
         assert len(serialize(evidence)) <= MAX_PAYLOAD_BYTES
+
+    def test_budget_enforced_with_few_long_lines(self):
+        # Capping the number of lines is not enough: five ~2 KB lines in each of
+        # errors and journal survive every count-based cut, so the payload must
+        # cap line length to honour the budget.
+        long = "E" * 2048
+        context = _context(
+            unit_logs=[f"2026-12-17 10:00:0{i} ERROR {long}-{i}" for i in range(5)],
+            journal=[f"2026-12-17 10:00:0{i} WARNING {long}-{i}" for i in range(5)],
+        )
+        evidence = bound_evidence(build_evidence("jaime/0", "nova", context))
+        assert len(serialize(evidence)) <= PAYLOAD_BUDGET_BYTES
+        assert evidence["truncated"] is True
 
 
 class TestHash:

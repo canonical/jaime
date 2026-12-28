@@ -59,6 +59,10 @@ _CAP_T1_SNAP_LOGS = 10
 _CAP_T2 = 25
 _CAP_T3_PREVIEW = 5
 
+# Last-resort per-line cap applied when Tier 1's line counts still exceed the
+# budget (a few very long lines survive every count-based cut).
+_LINE_CAP = 512
+
 # Deterministic drop order for Tier 2 sections when the budget is exceeded.
 _TIER2_ORDER = (
     "processes",
@@ -81,12 +85,22 @@ def _json(obj) -> str:
 
 
 def redact_tree(obj):
-    """Return a copy of ``obj`` with every string leaf passed through redaction."""
+    """Return a copy of ``obj`` with every string leaf passed through redaction.
+
+    A list of strings is redacted as one newline-joined block and split back,
+    so a secret that spans several lines (a PEM private key, or a log line a
+    collector already split on newlines) is caught by the multiline patterns
+    instead of slipping through one line at a time. Redacting the serialized
+    JSON instead would match across the separators between list elements and
+    corrupt the structure, so the block redaction is done here, per list.
+    """
     if isinstance(obj, str):
         return redact_text(obj)
     if isinstance(obj, dict):
         return {key: redact_tree(value) for key, value in obj.items()}
     if isinstance(obj, list):
+        if obj and all(isinstance(item, str) for item in obj):
+            return redact_text("\n".join(obj)).split("\n")
         return [redact_tree(value) for value in obj]
     return obj
 
@@ -117,6 +131,19 @@ def payload_hash(obj: dict) -> str:
 
 def _size(obj) -> int:
     return len(_json(obj).encode("utf-8"))
+
+
+def _final_size(ev: dict) -> int:
+    """Serialized size of the payload as returned, ``truncated``/``hash`` included.
+
+    ``hash`` is a fixed 64-character hex string, so a placeholder measures the
+    final shape before the real hash is computed.
+    """
+    return _size({**ev, "truncated": bool(ev.get("omissions")), "hash": "0" * 64})
+
+
+def _truncate_line(line: str, cap: int) -> str:
+    return line if len(line) <= cap else line[:cap] + " …[truncated]"
 
 
 # ---------------------------------------------------------------------------
@@ -339,47 +366,69 @@ def _prune(evidence: dict) -> dict:
     return evidence
 
 
+def _enforce_line_budget(ev: dict, omissions: list, budget: int) -> None:
+    """Final guarantee: cap line lengths, then drop Tier 1 lists until it fits.
+
+    Capping the number of lines does not bound a payload made of a few very long
+    lines, so the longest lists are truncated by characters first, then drained
+    field by field. Every cut is named in ``omissions``.
+    """
+    tier1 = ev.get("tier1", {})
+    if _final_size(ev) > budget:
+        for field in ("errors", "journal"):
+            value = tier1.get(field)
+            if isinstance(value, list):
+                tier1[field] = [_truncate_line(line, _LINE_CAP) for line in value]
+                omissions.append(f"tier1.{field}->{_LINE_CAP}chars")
+    for field in ("errors", "journal", "failed_systemd", "failed_snap_services", "failed_snap_logs"):
+        if _final_size(ev) <= budget:
+            break
+        if tier1.get(field):
+            tier1[field] = {} if field == "failed_snap_logs" else []
+            omissions.append(f"tier1.{field}")
+
+
 def bound_evidence(evidence: dict, budget: int = PAYLOAD_BUDGET_BYTES) -> dict:
     """Redact then bound ``evidence`` to ``budget``, marking every cut.
 
     Degradation is deterministic (Tier 3, then Tier 2 section by section, then a
-    capped Tier 1) and never raises; the returned payload carries a ``hash`` for
-    change-gating.
+    capped and line-truncated Tier 1) and never raises; the returned payload
+    carries a ``hash`` for change-gating. The budget is enforced on the payload
+    as it is returned (``truncated`` and ``hash`` included), not on the content
+    before those fields are added.
     """
     ev = _prune(redact_tree(evidence))
-    if _size(ev) <= budget:
-        ev["truncated"] = False
-        ev["hash"] = payload_hash(ev)
-        return ev
-
     omissions = ev.setdefault("omissions", [])
 
-    for name in sorted(ev.get("tier3", {})):
-        omissions.append(f"tier3.{name}")
-    ev["tier3"] = {}
+    if _final_size(ev) > budget:
+        for name in sorted(ev.get("tier3", {})):
+            omissions.append(f"tier3.{name}")
+        ev["tier3"] = {}
 
-    for name in _TIER2_ORDER:
-        if _size(ev) <= budget:
-            break
-        if name in ev.get("tier2", {}):
-            del ev["tier2"][name]
-            omissions.append(f"tier2.{name}")
+        for name in _TIER2_ORDER:
+            if _final_size(ev) <= budget:
+                break
+            if name in ev.get("tier2", {}):
+                del ev["tier2"][name]
+                omissions.append(f"tier2.{name}")
 
-    for cap in (20, 10, 5):
-        if _size(ev) <= budget:
-            break
-        for field in ("errors", "journal"):
-            value = ev.get("tier1", {}).get(field)
-            if isinstance(value, list) and len(value) > cap:
-                ev["tier1"][field] = value[:cap]
-                omissions.append(f"tier1.{field}->{cap}")
+        for cap in (20, 10, 5):
+            if _final_size(ev) <= budget:
+                break
+            for field in ("errors", "journal"):
+                value = ev.get("tier1", {}).get(field)
+                if isinstance(value, list) and len(value) > cap:
+                    ev["tier1"][field] = value[:cap]
+                    omissions.append(f"tier1.{field}->{cap}")
 
-    for field in ("failed_snap_logs", "failed_snap_services", "failed_systemd"):
-        if _size(ev) <= budget:
-            break
-        if ev.get("tier1", {}).get(field):
-            ev["tier1"][field] = {} if field == "failed_snap_logs" else []
-            omissions.append(f"tier1.{field}")
+        for field in ("failed_snap_logs", "failed_snap_services", "failed_systemd"):
+            if _final_size(ev) <= budget:
+                break
+            if ev.get("tier1", {}).get(field):
+                ev["tier1"][field] = {} if field == "failed_snap_logs" else []
+                omissions.append(f"tier1.{field}")
+
+        _enforce_line_budget(ev, omissions, budget)
 
     ev["truncated"] = bool(omissions)
     ev["hash"] = payload_hash(ev)

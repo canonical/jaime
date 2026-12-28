@@ -122,6 +122,14 @@ class TestRenderClusterReport:
         report = render_cluster_report(entry, members, {})
         assert "[stale]" in report
 
+    def test_failed_snap_logs_rendered(self):
+        members = self._members()
+        members[0]["evidence"]["tier1"]["failed_snap_logs"] = {"nova.api": ["ERROR snap service crashed"]}
+        entry = entry_new("postgresql", "jaime/1", members)
+        report = render_cluster_report(entry, members, {})
+        assert "Snap logs: nova.api" in report
+        assert "ERROR snap service crashed" in report
+
     def test_app_level_sections(self):
         entry = entry_new("postgresql", "jaime/1", [])
         app_level = {

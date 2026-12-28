@@ -54,8 +54,11 @@ Re-run on the leader: juju run jaime/1 get-suggestion
 ```
 
 Run the action on the leader to get the answer, `ask` a follow-up or list the
-conversation. A single-unit application's incidents are unaffected — those
-actions behave exactly as before.
+conversation. The printed command targets the leader's **aggregate** incident id
+when one is published, since the leader cannot resolve a follower's own per-unit
+id; without one the id is omitted and the leader resolves its single open
+aggregate. A single-unit application's incidents are unaffected — those actions
+behave exactly as before.
 
 ## Limitations
 
@@ -74,6 +77,10 @@ actions behave exactly as before.
 - One AI call is made per aggregate entry. If a lone fault later becomes a
   cluster, the report is regenerated from the new evidence but no second AI call
   is made for the same episode.
+- While a peer has not published its state yet, the application is treated as
+  possibly multi-unit, so the automatic call is deferred rather than risking a
+  second call once the peer's membership is known. A peer that never publishes
+  keeps this application's automatic call deferred.
 
 ## Same-machine deduplication
 
@@ -82,3 +89,7 @@ When two Jaime units share a machine and both watch the same co-located unit
 name acts and the other stands down, saying so in its unit status. This needs
 `watch-applications` and the controller credentials that co-located monitoring
 already requires.
+
+A unit that stands down also closes any incident it had already opened for a
+co-located unit it no longer acts for, so it is not published as a duplicate
+member of the leader's cluster incident.

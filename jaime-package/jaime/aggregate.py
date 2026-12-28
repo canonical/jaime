@@ -150,6 +150,8 @@ def _render_evidence(lines: list[str], member: dict) -> None:
     _fenced(lines, "Journal (errors/warnings)", tier1.get("journal") or [])
     _fenced(lines, "Failed systemd units", tier1.get("failed_systemd") or [])
     _fenced(lines, "Failed snap services", tier1.get("failed_snap_services") or [])
+    for service, snap_lines in sorted((tier1.get("failed_snap_logs") or {}).items()):
+        _fenced(lines, f"Snap logs: {service}", snap_lines)
 
     tier2 = evidence.get("tier2") or {}
     for key, title in _TIER2_TITLES:

@@ -155,6 +155,7 @@ class JaimeCharm(CoreMixin, CharmBase):
         lower_peer = self._same_machine_dedup(other_jaime)
         if lower_peer is not None:
             observations = [obs for obs in observations if obs[0] not in co_located_units]
+            self._retire_stood_down(co_located_units)
 
         self._process_units(observations)
         self._publish_cluster_state()
@@ -301,6 +302,40 @@ class JaimeCharm(CoreMixin, CharmBase):
                 f"{self._ready_message()}; standing down for co-located units ({acting_peer} acts on this machine)"
             )
 
+    def _retire_stood_down(self, units: set[str]) -> None:
+        """Close incidents for units this unit no longer acts for (Decision 5).
+
+        Filtering the observations stops new incidents, but an incident opened
+        before the peer relation formed, or before a lower-named peer appeared,
+        would otherwise stay open in the tracker and keep being published as a
+        fresh cluster member every cycle. Closing it retires this unit's
+        contribution; if the unit is still unhealthy when this unit resumes
+        acting, a new incident opens then.
+        """
+        ts = utc_now_iso()
+        for unit_name in sorted(units):
+            incident_dict = self._status_tracker.current_incident(unit_name)
+            if not incident_dict or not self._status_tracker.has_open_incident(unit_name):
+                continue
+            closed = Incident.from_dict(incident_dict).close()
+            self._status_tracker.close_incident(unit_name, closed.to_dict())
+            self._log_event(
+                logging.INFO,
+                "incident-closed",
+                ts,
+                unit=unit_name,
+                reason="standing down",
+                incident=closed.to_dict(),
+            )
+            self._audit(
+                "incident-closed",
+                ts,
+                unit=unit_name,
+                reason="standing down",
+                incident_id=closed.id,
+                closed_at=closed.closed_at,
+            )
+
     def _principal_observations(self) -> list[tuple[str, str, str, str]]:
         """Principal observations from goal-state: ``(unit, status, since, message)``.
 
@@ -392,18 +427,26 @@ class JaimeCharm(CoreMixin, CharmBase):
         which carries no channel, revision or config values, so the controller
         is the only source for them.
         """
-        principal_app = self._get_principal_name()
-        if not principal_app:
+        self._add_controller_details(context, self._get_principal_name())
+
+    def _add_controller_details(self, context: dict, app: str) -> None:
+        """Add ``app``'s charm details and live config to a report context.
+
+        Best-effort, as ``_add_principal_controller_details``: both are omitted
+        when the application cannot be resolved or controller credentials are
+        absent.
+        """
+        if not app:
             return
         context["app_metadata"] = self._full_status_query(
-            lambda full_status: extract_app_metadata(full_status, principal_app),
+            lambda full_status: extract_app_metadata(full_status, app),
             {},
-            "principal app metadata",
+            "app metadata",
         )
         context["juju_config"] = self._controller_query(
-            lambda client: client.application_get(principal_app).get("config", {}),
+            lambda client: client.application_get(app).get("config", {}),
             {},
-            "principal config",
+            "app config",
         )
 
     # ------------------------------------------------------------------
@@ -504,12 +547,22 @@ class JaimeCharm(CoreMixin, CharmBase):
         return states, evidences
 
     def _app_is_multi_unit(self, app: str) -> bool:
-        """Whether any peer also watches ``app`` (making this a multi-unit app)."""
+        """Whether any peer also watches ``app`` (making this a multi-unit app).
+
+        A peer that has not published its ``state`` yet is treated as a possible
+        watcher, so the leader does not make a per-unit automatic call that the
+        peer's later publication would turn into a second call for the same
+        episode (Decision 8). Once a peer has published, only its actual
+        ``monitored_apps`` count, so a peer watching a different application does
+        not keep deferring this one.
+        """
         relation = self._cluster_relation()
         if relation is None:
             return False
         for unit in relation.units:
             state = deserialize(relation.data[unit].get("state", ""))
+            if not state:
+                return True
             if app in (state.get("monitored_apps") or []):
                 return True
         return False
@@ -538,23 +591,48 @@ class JaimeCharm(CoreMixin, CharmBase):
             return
         relation.data[self.app]["aggregate"] = serialize(entries)
 
-    def _collect_app_level_context(self) -> dict:
-        """Application-level evidence for the cluster report, collected lightly.
+    def _collect_app_level_context(self, app: str, members: list) -> dict:
+        """Application-level evidence for the cluster report, for one application.
 
-        Only the charm's config schema/actions/metadata and the principal's live
+        Only the charm's config schema/actions/metadata and the app's live
         config, not a full unit collection; the leader supplies this once for the
-        whole application (Decision 6).
+        whole application (Decision 6). The charm files are read from a unit of
+        ``app`` local to the leader, so the report describes the monitored
+        application rather than the leader's own principal.
         """
-        principal_unit = self._principal_unit_name()
-        if not principal_unit:
+        unit = self._local_unit_for_app(app, members)
+        if not unit:
             return {}
-        context = {"charm_config": collect_charm_config(principal_unit)}
-        self._add_principal_controller_details(context)
+        context = {"charm_config": collect_charm_config(unit)}
+        self._add_controller_details(context, app)
         return context
+
+    def _local_unit_for_app(self, app: str, members: list) -> str:
+        """A unit of ``app`` on this machine, or '' when none is local.
+
+        The principal is resolved directly. A co-located application is resolved
+        from the aggregate members, preferring the leader's own member and then
+        any member whose charm files are readable here; a remote unit's files
+        read as empty, so it is skipped rather than yielding the wrong report.
+        """
+        if app == self._get_principal_name():
+            return self._principal_unit_name() or ""
+        own = next((m for m in members if m.get("jaime_unit") == self.unit.name), None)
+        ordered = ([own] if own else []) + list(members)
+        seen: set[str] = set()
+        for member in ordered:
+            unit = member.get("monitored_unit", "")
+            if not unit or unit in seen:
+                continue
+            seen.add(unit)
+            if any(collect_charm_config(unit).values()):
+                return unit
+        return ""
 
     def _write_cluster_report(self, entry: dict, members: list) -> str:
         """Render and write the one cluster report; returns its path ('' on failure)."""
-        content = render_cluster_report(entry, members, self._collect_app_level_context())
+        app_level = self._collect_app_level_context(entry.get("app", ""), members)
+        content = render_cluster_report(entry, members, app_level)
         name = f"{(entry.get('incident') or {}).get('id', '')}.md"
         path = report_path(self.model.config.get("report-dir", ""), name)
         try:
@@ -672,9 +750,18 @@ class JaimeCharm(CoreMixin, CharmBase):
                 entries[app] = entry
                 self._make_cluster_call(app, entry, members, now_iso)
                 changed = True
-            elif entry.get("members") != members_map or entry.get("mode") != mode:
+            elif (
+                entry.get("members") != members_map
+                or entry.get("mode") != mode
+                or entry.get("leader") != self.unit.name
+                or not self._aggregate_report_content(entry)
+            ):
+                # Members, mode, ownership or a missing report (a new leader's
+                # disk has none) all require the report to be rewritten; only the
+                # automatic call itself is one-per-episode, never re-made here.
                 entry["members"] = members_map
                 entry["mode"] = mode
+                entry["leader"] = self.unit.name
                 entry["updated_at"] = now_iso
                 path = self._write_cluster_report(entry, members)
                 if path:
@@ -708,6 +795,20 @@ class JaimeCharm(CoreMixin, CharmBase):
             if (entry.get("incident") or {}).get("id") == incident_id:
                 return entry
         return None
+
+    def _aggregate_id_for_member(self, per_unit_incident_id: str) -> str:
+        """The aggregate incident id a per-unit incident belongs to, or ''.
+
+        The leader resolves incidents by aggregate id, so a follower's rejected
+        action prints this id (from the shared member map) rather than its own
+        per-unit id, which the leader cannot look up.
+        """
+        if not per_unit_incident_id:
+            return ""
+        for entry in self._aggregate_entries().values():
+            if per_unit_incident_id in (entry.get("members") or {}).values():
+                return (entry.get("incident") or {}).get("id", "")
+        return ""
 
     def _aggregate_report_content(self, entry: dict) -> str:
         name = entry.get("report_file") or f"{(entry.get('incident') or {}).get('id', '')}.md"
