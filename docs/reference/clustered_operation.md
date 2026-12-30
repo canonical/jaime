@@ -32,9 +32,12 @@ peer relation and keeps per-unit behaviour.
   its usage in the entry. Followers never make an automatic call for an
   application watched by more than one unit.
 - The call is **claimed** in the shared entry before the provider is invoked, so
-  a crash or a leader change between the call and the save does not duplicate it;
-  an interrupted claim is retried only after a timeout. The report is rebuilt
-  whenever a member's evidence or staleness changes, without a second call.
+  a crash or a leader change during the call does not duplicate it. The claim is
+  **not auto-retried** — it may have already completed — so a stuck claim stays
+  visible (in `show-status`/`list-incidents`) until an operator clears it with
+  `reset`. The report is rebuilt whenever a member's evidence or staleness
+  changes, without a second call, and only once the rebuild has actually been
+  saved, so a failed rewrite is retried rather than accepted as caught up.
 - A single-unit application is unchanged: its one unit makes its own automatic
   call as before.
 
@@ -62,17 +65,24 @@ conversation. The printed command targets the leader's **aggregate** incident id
 when one is published, since the leader cannot resolve a follower's own per-unit
 id; without one the id is omitted and the leader resolves its single open
 aggregate. A single-unit application's incidents are unaffected — those actions
-behave exactly as before.
+behave exactly as before. A peer leaving the relation can briefly make an
+application look single-unit again while its aggregate is still open; a
+follower still redirects rather than answering locally in that window.
 
 When more than one aggregate incident is open, name one with `incident-id` —
 `get-suggestion` now takes it too, alongside `ask` and `list-suggestions`. A
 no-id request with several open aggregates fails as ambiguous rather than falling
-through to a per-unit answer.
+through to a per-unit answer. An `incident-id` that names neither an open
+aggregate nor a matching per-unit incident also fails, rather than silently
+answering for an unrelated incident.
 
-`reset` on the leader also closes its open aggregate entries, so a reset does not
-leave the shared entry in `show-status` or as the target of `get-suggestion`.
-`list-incidents` lists the leader's shared entries and ignores the local per-unit
-records of cluster incidents, so the aggregate view follows the current leader.
+`reset` on the leader also closes its open aggregate entries — including a stuck
+`in_progress` claim — so a reset does not leave the shared entry in `show-status`
+or as the target of `get-suggestion`. `list-incidents` merges in the leader's
+shared entries and drops the local per-unit records of the currently live
+cluster incidents, so the aggregate view follows the current leader; a past
+episode an application's later one has since overwritten still appears, read
+back from the audit log.
 
 ## Limitations
 

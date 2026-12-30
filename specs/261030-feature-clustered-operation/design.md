@@ -331,7 +331,7 @@ name. The entry holds:
 | `suggestion` | the generated suggestion, redacted and bounded, or absent |
 | `usage` | the token/cost record of the one call, or absent |
 | `call_state` | `pending` / `in_progress` / `done`: the automatic call's claim state |
-| `call_claimed_at` | when an `in_progress` claim was written, for retrying an interrupted attempt |
+| `call_claimed_at` | when an `in_progress` claim was written, kept for visibility; not used to time out a retry |
 | `members_hash` | hash of the report's inputs (members, evidence hashes, staleness) |
 
 The per-unit payloads of Decision 6 stay in each **unit** databag; this entry is
@@ -347,13 +347,22 @@ every peer can read it — the trust boundary is the Jaime application's own uni
 
 The single automatic call is **claimed before the provider is invoked**: the
 leader sets `call_state=in_progress` with `call_claimed_at` and persists it to the
-databag, then calls, then records `done`. A crash or a leadership loss between the
-call and the save leaves an `in_progress` claim; a later cycle re-attempts only
-once the claim is older than a fixed timeout, so an interrupted attempt is retried
-but a completed one is not repeated. Report creation failing is distinct from a
-completed attempt: while the report is missing the claim stays `pending` and the
-call is made once the report is written. The report is rewritten whenever
-`members_hash` changes — members, evidence or staleness — without a second call.
+databag, then calls, then records `done`. The claim is **not auto-retried**: an
+`in_progress` claim stays `in_progress` across leadership changes and crashes,
+whatever `call_claimed_at` says, because the provider call may have already
+completed — the only thing a crash or a lost leadership proves is that the
+`done` save did not land, not that the call did not happen. Auto-retrying would
+risk a second provider call (and a second, possibly different, suggestion) for
+an episode that was already answered. A stuck `in_progress` claim is instead
+surfaced (`call_state` is part of the `show-status` and `list-incidents` rows)
+and cleared only by an explicit `reset`, which closes the entry; the next cycle
+then opens a fresh episode with its own call if the application is still
+unhealthy. Report creation failing is distinct from a claimed call: while the
+report is missing the claim stays `pending` and the call is made once the
+report is written. The report is rewritten whenever `members_hash` changes —
+members, evidence or staleness — without a second call, and `members_hash`
+itself only advances once the rewrite it describes has actually been saved, so
+a failed rewrite is retried rather than silently accepted as caught up.
 
 Rejected:
 
@@ -383,10 +392,17 @@ call; `ask` and `list-suggestions` treat the same no-id case the same way.
 
 `reset` on the leader also closes every open aggregate entry (reason `manual
 reset`) and republishes its own unit state, so a reset does not leave the shared
-entry open in `show-status` or as the target of `get-suggestion`. `list-incidents`
+entry open in `show-status` or as the target of `get-suggestion` — including a
+stuck `in_progress` claim, which `reset` is the way to clear. `list-incidents`
 drops the local `cluster` audit rows and merges the leader's shared entries, so
 the aggregate view follows the current leader rather than whichever unit happened
-to write the rows.
+to write the rows; a follower drops every `cluster` row unconditionally. The one
+exception is historical: because the leader keeps only one live entry per
+application, a closed episode that a later episode has since overwritten would
+otherwise disappear even though its audit rows remain on disk. The leader keeps
+a `cluster` row from the audit log whenever its incident id is not the one
+`_aggregate_incident_records` already reports fresh, so a past episode stays
+visible once it is no longer the live one.
 
 Rejected:
 
@@ -408,7 +424,7 @@ Re-run on the leader: juju run <leader-unit> <action> [params]
 
 | `action` | `<verb>` | `[params]` |
 | --- | --- | --- |
-| `get-suggestion` | `get a suggestion` | none |
+| `get-suggestion` | `get a suggestion` | `incident-id=<aggregate-id>` |
 | `ask` | `answer` | `incident-id=<aggregate-id> question="..."` (the operator's question, if any) |
 | `list-suggestions` | `list suggestions` | `incident-id=<aggregate-id>` |
 
@@ -418,6 +434,17 @@ the follower's per-unit incident id: the leader resolves incidents by aggregate
 id and cannot look up a follower's own id. When no aggregate id has been
 published yet the id is omitted and the leader resolves its single open
 aggregate. The prose still names the incident's short id.
+
+Whether an incident is leader-owned (and must redirect) also accounts for an
+open aggregate entry, not only the current watcher count: a peer leaving the
+relation can temporarily make an application look single-unit again while its
+aggregate is still open (Decision 9), and a follower must still redirect for it
+rather than serving its own per-unit incident locally.
+
+`get-suggestion`'s explicit `incident-id`, when it names neither an open
+aggregate nor a matching per-unit incident, fails rather than falling back to
+whichever per-unit incident happens to be open — a typo or a stale id must not
+silently generate a suggestion for an unrelated incident.
 
 The ownership check runs **before** the suggestion-cache lookup, so a follower
 never returns a cached suggestion.
@@ -478,12 +505,12 @@ entry references it. If the Juju leader were `jaime/0`, ownership would follow
   per application rather than once per peer; its suggestion is redacted and
   bounded before it is written, and the follower rejection message of Decision 11
   carries no report content or secret.
-- The call claim removes the duplicate-call window on a crash or a leadership
-  loss between the provider call and the save, but Juju gives no atomic
-  leader-and-databag transaction: a crash in the instant between writing the
-  `in_progress` claim and invoking the provider can still leave a claim that a
-  successor re-attempts after the timeout. The residual window is that instant,
-  not the whole call.
+- The call claim removes the duplicate-call risk of a crash or a leadership
+  loss during the provider call: the claim is not auto-retried, so an
+  interrupted attempt stalls that episode (visible as a stuck `in_progress`
+  claim) rather than risking a second call for one that may have already
+  succeeded. The operator clears it with `reset`, which closes the entry and
+  lets a still-unhealthy application open a fresh episode next cycle.
 
 ## Edge cases
 

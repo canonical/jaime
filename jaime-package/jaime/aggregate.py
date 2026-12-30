@@ -23,23 +23,24 @@ from jaime.cluster import is_stale
 from jaime.incident import Incident
 from jaime.redact import redact_text
 from jaime.report import render_app_level_sections
-from jaime.timeutil import parse_ts, utc_now, utc_now_iso
+from jaime.timeutil import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
 MODE_SINGLE = "single"
 MODE_CLUSTER = "cluster"
 
-# The aggregate's automatic-call state machine (Decision 9, #review). The claim
-# is persisted before the provider call, so a crash or a lost leadership between
-# the call and the save does not silently allow a second call.
+# The aggregate's automatic-call state machine (Decision 9). The claim is
+# persisted before the provider call, so a crash or a lost leadership between
+# the call and the save does not silently allow a second call. It is not
+# auto-retried: ``in_progress`` observed on a later cycle proves only that the
+# ``done`` save did not land, not that the call itself never happened, so
+# retrying could duplicate a call that already succeeded. ``reset`` is the
+# explicit recovery: it closes the entry, and a still-unhealthy application
+# opens a fresh episode, and claim, next cycle.
 CALL_STATE_PENDING = "pending"
 CALL_STATE_IN_PROGRESS = "in_progress"
 CALL_STATE_DONE = "done"
-
-# A claim older than this may be re-attempted: a successor treats an interrupted
-# attempt as abandoned. Comfortably above the remote provider's call timeout.
-CALL_CLAIM_TIMEOUT_MINUTES = 15
 
 
 def mode_for(member_count: int) -> str:
@@ -96,12 +97,12 @@ def members_fingerprint(members: list[dict]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def call_is_due(entry: dict, now=None, timeout_minutes: int = CALL_CLAIM_TIMEOUT_MINUTES) -> bool:
+def call_is_due(entry: dict) -> bool:
     """Whether the leader should attempt the aggregate's automatic call this cycle.
 
-    ``pending`` is due; ``done`` is not; ``in_progress`` is due again only once
-    its claim is older than ``timeout_minutes`` (a crash between the provider
-    call and the save). A closed entry is never due.
+    ``pending`` is due; ``in_progress`` and ``done`` are not — an ``in_progress``
+    claim is never auto-retried (Decision 9), since it may already have
+    succeeded; ``reset`` is the explicit recovery. A closed entry is never due.
     """
     if not entry or entry.get("closed_at") is not None:
         return False
@@ -110,14 +111,7 @@ def call_is_due(entry: dict, now=None, timeout_minutes: int = CALL_CLAIM_TIMEOUT
         # Entry written before ``call_state`` existed: ``reported`` means the
         # call was already attempted.
         return not entry.get("reported", False)
-    if state == CALL_STATE_DONE:
-        return False
-    if state == CALL_STATE_IN_PROGRESS:
-        ts = parse_ts(entry.get("call_claimed_at", ""))
-        if ts is None:
-            return True
-        return ((now or utc_now()) - ts).total_seconds() > timeout_minutes * 60
-    return True
+    return state == CALL_STATE_PENDING
 
 
 def build_members(app: str, states: dict, evidences: dict, failure_timeout_minutes: int, now) -> list[dict]:

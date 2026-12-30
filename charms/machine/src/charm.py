@@ -654,16 +654,18 @@ class JaimeCharm(CoreMixin, CharmBase):
             return ""
         return path
 
-    def _write_cluster_report_for_entry(self, app: str, entry: dict, members: list, now_iso: str, reason: str) -> None:
+    def _write_cluster_report_for_entry(self, app: str, entry: dict, members: list, now_iso: str, reason: str) -> bool:
         """Render and write the entry's report, audit it, and record the file name.
 
-        On failure ``report_file`` is left unset, so the provider call is not
-        attempted and the next cycle retries the write: the call reads the report
-        from disk, so the report must exist first.
+        Returns whether the write succeeded. On failure ``report_file`` is left
+        unset (on first write) or unchanged (on a refresh), so the next cycle
+        retries: the call reads the report from disk, so the report must exist
+        first, and a refresh's other recorded inputs must not be marked caught
+        up until the write they describe has actually landed.
         """
         path = self._write_cluster_report(entry, members)
         if not path:
-            return
+            return False
         entry["report_file"] = os.path.basename(path)
         self._audit(
             "report-generated",
@@ -675,6 +677,7 @@ class JaimeCharm(CoreMixin, CharmBase):
             report_path=path,
             reason=reason,
         )
+        return True
 
     def _entry_members_open(self, entry: dict, states: dict) -> bool:
         """Whether any recorded member still has an open incident for the entry's app.
@@ -803,16 +806,22 @@ class JaimeCharm(CoreMixin, CharmBase):
                 entry["members"] = members_map
                 entry["mode"] = mode
                 entry["leader"] = self.unit.name
-                entry["members_hash"] = fingerprint
                 entry["updated_at"] = now_iso
                 entries[app] = entry
                 changed = True
-                self._write_cluster_report_for_entry(app, entry, members, now_iso, "refresh")
+                if self._write_cluster_report_for_entry(app, entry, members, now_iso, "refresh"):
+                    # ``members_hash`` advances only once the report it describes
+                    # has actually been written: a failed write must keep the old
+                    # hash, so the mismatch here still triggers a retry next cycle
+                    # (the old report also keeps being served up to the call in
+                    # the meantime, exactly as before the write was attempted).
+                    entry["members_hash"] = fingerprint
 
             # Automatic call: claim in the databag before invoking the provider.
             # The report must exist first; a failed write leaves the call pending
-            # and it is attempted once the write succeeds.
-            if call_is_due(entry, now) and self._aggregate_report_content(entry):
+            # and it is attempted once the write succeeds. A stuck ``in_progress``
+            # claim is never retried here (Decision 9); ``reset`` is the recovery.
+            if call_is_due(entry) and self._aggregate_report_content(entry):
                 entry["call_state"] = CALL_STATE_IN_PROGRESS
                 entry["call_claimed_at"] = now_iso
                 entries[app] = entry
@@ -823,6 +832,18 @@ class JaimeCharm(CoreMixin, CharmBase):
 
         if changed:
             self._save_aggregate_entries(entries)
+
+    def _app_has_open_aggregate(self, app: str) -> bool:
+        """Whether an open aggregate entry already exists for ``app``.
+
+        An open aggregate makes the application's episode leader-owned even
+        while the watcher set has temporarily dropped below two (a peer
+        leaving the relation), so both the automatic-call path and the
+        action-redirect path must treat it the same way.
+        """
+        return any(
+            entry.get("closed_at") is None for entry in self._aggregate_entries().values() if entry.get("app") == app
+        )
 
     def _auto_suggest_enabled(self, unit_name: str) -> bool:
         """A multi-unit application's automatic call belongs to the leader (Decision 8).
@@ -835,13 +856,19 @@ class JaimeCharm(CoreMixin, CharmBase):
         app = app_of(unit_name)
         if self._app_is_multi_unit(app):
             return False
-        return not any(
-            entry.get("closed_at") is None for entry in self._aggregate_entries().values() if entry.get("app") == app
-        )
+        return not self._app_has_open_aggregate(app)
 
     def _leader_redirect(self, unit_name: str, incident: dict):
-        """Redirect a follower's action for a leader-owned incident (Decision 11)."""
-        if not self._app_is_multi_unit(app_of(unit_name)):
+        """Redirect a follower's action for a leader-owned incident (Decision 11).
+
+        Leader-owned also while an open aggregate entry exists for the
+        application, even if the watcher set has temporarily dropped below two
+        (matching :meth:`_auto_suggest_enabled`), so a follower cannot serve a
+        shared episode's incident locally just because it briefly looks
+        single-unit.
+        """
+        app = app_of(unit_name)
+        if not self._app_is_multi_unit(app) and not self._app_has_open_aggregate(app):
             return None
         if self.unit.is_leader():
             return None
@@ -913,9 +940,24 @@ class JaimeCharm(CoreMixin, CharmBase):
                     "closed_at": entry.get("closed_at"),
                     "status": "open" if entry.get("closed_at") is None else "closed",
                     "cluster": True,
+                    "call_state": entry.get("call_state", ""),
                 }
             )
         return records
+
+    def _aggregate_live_incident_ids(self) -> set:
+        """Incident ids of the currently tracked per-app aggregate entries.
+
+        Readable from any peer (the application databag), not leader-gated:
+        ``list-incidents`` needs it to distinguish a historical episode (only
+        on the audit log) from the one currently live, regardless of which
+        unit happens to serve the action.
+        """
+        return {
+            (entry.get("incident") or {}).get("id", "")
+            for entry in self._aggregate_entries().values()
+            if (entry.get("incident") or {}).get("id", "")
+        }
 
     def _reset_cluster_state(self) -> None:
         """Close the leader's open aggregate entries and republish this unit's state.
@@ -964,6 +1006,7 @@ class JaimeCharm(CoreMixin, CharmBase):
                     "incident-id": incident.get("id", ""),
                     "incident-opened-at": entry.get("opened_at", ""),
                     "last-reported": entry.get("updated_at", ""),
+                    "call-state": entry.get("call_state", ""),
                 }
             )
         return records

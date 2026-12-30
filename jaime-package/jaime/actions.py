@@ -93,7 +93,7 @@ class ActionsMixin:
         per_unit_id = incident.get("id") or ""
         aggregate_id = self._aggregate_id_for_member(per_unit_id)
         short_id = (aggregate_id or per_unit_id)[:8]
-        if action == "list-suggestions":
+        if action in ("list-suggestions", "get-suggestion"):
             params = f"incident-id={aggregate_id}" if aggregate_id else ""
         elif action == "ask" and aggregate_id:
             params = f"incident-id={aggregate_id} {params}".strip()
@@ -220,9 +220,12 @@ class ActionsMixin:
                 event.fail(self._ambiguous_aggregate_message())
                 return
 
-        open_incidents = self._status_tracker.incidents()
+        # An explicit id that matched no aggregate must still be resolved
+        # against the per-unit incidents, rather than silently falling through
+        # to whichever one happens to be open first.
+        open_incidents = self._status_tracker.incidents(incident_id)
         if not open_incidents:
-            event.fail("no open incident found")
+            event.fail(f"no incident found for id {incident_id}" if incident_id else "no open incident found")
             return
         unit_name, _entry, inc = open_incidents[0]
 
@@ -735,14 +738,23 @@ class ActionsMixin:
 
         Correlates ``incident-start`` / ``report-generated`` /
         ``incident-closed`` events by incident id, with an optional ``unit``
-        filter. Local ``cluster`` audit rows are dropped and the leader's shared
-        aggregate entries are merged in instead, so a leader change does not
-        move the aggregate view to whichever unit happened to write the rows.
+        filter. A follower drops every local ``cluster`` audit row, so a leader
+        change does not move the aggregate view to whichever unit happened to
+        write the rows (Decision 10). The leader also drops a ``cluster`` row,
+        but only when it is the currently tracked episode for its application —
+        :meth:`_aggregate_incident_records` already reports that one fresh; a
+        closed episode since overwritten by a later one for the same
+        application stays visible from the audit log instead of disappearing.
         Tolerates a missing or malformed log. The result is a JSON array under
         ``result`` because Juju action results are a flat map of scalars.
         """
         unit = event.params.get("unit", "").strip()
-        incidents = [r for r in list_incidents(self.model.config.get("audit-log-path", "")) if not r.get("cluster")]
+        raw_incidents = list_incidents(self.model.config.get("audit-log-path", ""))
+        if self.unit.is_leader():
+            live_ids = self._aggregate_live_incident_ids()
+            incidents = [r for r in raw_incidents if not r.get("cluster") or r.get("incident_id") not in live_ids]
+        else:
+            incidents = [r for r in raw_incidents if not r.get("cluster")]
         aggregates = self._aggregate_incident_records()
         if unit:
             incidents = [r for r in incidents if r.get("unit") == unit]

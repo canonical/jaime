@@ -3,7 +3,6 @@
 import datetime
 
 from jaime.aggregate import (
-    CALL_CLAIM_TIMEOUT_MINUTES,
     CALL_STATE_DONE,
     CALL_STATE_IN_PROGRESS,
     CALL_STATE_PENDING,
@@ -156,24 +155,28 @@ class TestCallLifecycle:
     def test_new_entry_is_pending_and_due(self):
         entry = self._entry()
         assert entry["call_state"] == CALL_STATE_PENDING
-        assert call_is_due(entry, _NOW) is True
+        assert call_is_due(entry) is True
 
     def test_done_entry_not_due(self):
-        assert call_is_due(self._entry(call_state=CALL_STATE_DONE), _NOW) is False
+        assert call_is_due(self._entry(call_state=CALL_STATE_DONE)) is False
 
-    def test_in_progress_due_only_after_claim_timeout(self):
+    def test_in_progress_never_auto_retried(self):
+        # An in_progress claim observed on a later cycle may already have
+        # completed its call; it is not auto-retried however old the claim is
+        # (Decision 9) — only an explicit ``reset`` recovers it.
         entry = self._entry(call_state=CALL_STATE_IN_PROGRESS, call_claimed_at=_NOW.isoformat())
-        assert call_is_due(entry, _NOW) is False
-        later = _NOW + datetime.timedelta(minutes=CALL_CLAIM_TIMEOUT_MINUTES + 1)
-        assert call_is_due(entry, later) is True
+        assert call_is_due(entry) is False
+        much_later = _NOW + datetime.timedelta(days=1)
+        stale_entry = self._entry(call_state=CALL_STATE_IN_PROGRESS, call_claimed_at=much_later.isoformat())
+        assert call_is_due(stale_entry) is False
 
     def test_closed_entry_never_due(self):
-        assert call_is_due(self._entry(closed_at=_NOW.isoformat()), _NOW) is False
+        assert call_is_due(self._entry(closed_at=_NOW.isoformat())) is False
 
     def test_legacy_entry_uses_reported_flag(self):
         # Entries written before call_state existed: reported means attempted.
-        assert call_is_due({"reported": True}, _NOW) is False
-        assert call_is_due({"reported": False}, _NOW) is True
+        assert call_is_due({"reported": True}) is False
+        assert call_is_due({"reported": False}) is True
 
     def test_fingerprint_changes_with_evidence_and_stale(self):
         base = [{"jaime_unit": "jaime/0", "per_unit_incident_id": "a", "evidence": {"hash": "h1"}, "stale": False}]

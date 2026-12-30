@@ -265,12 +265,47 @@ class TestActionHooks:
         assert "incident-id=agg-uuid-0001" in message
         assert "juju run jaime/1 list-suggestions" in message
 
+    def test_get_suggestion_follower_redirect_targets_aggregate_id(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=False)
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        entry = {
+            "app": "postgresql",
+            "mode": "single",
+            "leader": "jaime/1",
+            "members": {"jaime/0": "a"},
+            "incident": {"id": "agg-uuid-0001", "opened_at": "x"},
+            "closed_at": None,
+        }
+        h.update_relation_data(rel, "jaime", {"leader": "jaime/1", "aggregate": json.dumps({"postgresql": entry})})
+        message = h.charm._per_unit_redirect("get-suggestion", "get a suggestion", "postgresql/0", {"id": "a"})
+        assert "incident-id=agg-uuid-0001" in message
+        assert "juju run jaime/1 get-suggestion" in message
+
     def test_leader_redirect_fallback_when_unpublished(self, tmp_path):
         h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=False)
         set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
         assert h.charm._leader_redirect("postgresql/0", {"id": "x"}) == ""
         message = h.charm._per_unit_redirect("ask", "answer", "postgresql/0", {"id": "x"})
         assert "has not published yet" in message
+
+    def test_leader_redirect_during_watcher_dip_with_open_aggregate(self, tmp_path):
+        # The peer (the leader) has stopped watching postgresql, so
+        # _app_is_multi_unit alone would say this looks single-unit again. But
+        # its aggregate for postgresql is still open, so the episode remains
+        # leader-owned and a follower must still redirect for it.
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=False)
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1", apps=("redis",)))
+        assert h.charm._app_is_multi_unit("postgresql") is False
+        entry = {
+            "app": "postgresql",
+            "mode": "single",
+            "leader": "jaime/1",
+            "members": {"jaime/0": "a"},
+            "incident": {"id": "agg-uuid-0002", "opened_at": "x"},
+            "closed_at": None,
+        }
+        h.update_relation_data(rel, "jaime", {"leader": "jaime/1", "aggregate": json.dumps({"postgresql": entry})})
+        assert h.charm._leader_redirect("postgresql/0", {"id": "a"}) == "jaime/1"
 
     def test_aggregate_views_leader_only(self, tmp_path):
         h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
@@ -521,6 +556,52 @@ class TestCallClaimAndRecovery:
         assert write.call_count == 1
         assert run.call_count == 0
 
+    def test_failed_refresh_write_is_retried_next_cycle(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        seed_incident(h, "postgresql/0", "a")
+        set_peer(
+            h,
+            rel,
+            "jaime/1",
+            peer_state(
+                "jaime/1",
+                {
+                    "incident_id": "b",
+                    "unit": "postgresql/1",
+                    "workload": "error",
+                    "status_message": "",
+                    "first_seen": "",
+                    "status_since": "",
+                },
+            ),
+        )
+        h.charm._publish_cluster_state()
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            h.charm._aggregate()
+        hash_before = entries_of(h)["postgresql"]["members_hash"]
+
+        # The peer's evidence changes (a refresh is due), but the write fails.
+        h.update_relation_data(rel, "jaime/1", {"evidence:postgresql": json.dumps({"hash": "new-hash", "tier1": {}})})
+        with (
+            mock.patch.object(JaimeCharm, "_write_cluster_report", return_value=""),
+            mock.patch.object(JaimeCharm, "_run_mode_logic") as run,
+        ):
+            h.charm._aggregate()
+        assert run.call_count == 0
+        # members_hash must not advance: a failed write must not be mistaken for
+        # a successful one, or the mismatch that triggers the retry is lost.
+        assert entries_of(h)["postgresql"]["members_hash"] == hash_before
+
+        # Disk recovers: the next cycle retries the rewrite and advances the hash.
+        with (
+            mock.patch.object(JaimeCharm, "_write_cluster_report", wraps=h.charm._write_cluster_report) as write,
+            mock.patch.object(JaimeCharm, "_run_mode_logic") as run2,
+        ):
+            h.charm._aggregate()
+        assert write.call_count == 1
+        assert run2.call_count == 0
+        assert entries_of(h)["postgresql"]["members_hash"] != hash_before
+
     def test_deferred_per_unit_call_resumes_when_single_unit(self, tmp_path):
         h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
         # A peer on the relation with no published state: membership unknown.
@@ -547,6 +628,60 @@ class TestCallClaimAndRecovery:
             h.charm._resume_pending_auto_suggests()
         assert run2.call_count == 1
         assert not h.charm._status_tracker.current_incident("postgresql/0").get("pending_auto_suggest")
+
+    def test_deferred_per_unit_call_kept_pending_on_report_read_failure(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        incident = Incident.open().with_report("missing.md").with_pending_auto_suggest(True)
+        h.charm._status_tracker._state = {
+            "postgresql/0": {
+                "status": "error",
+                "since": "2026-12-18T11:00:00+00:00",
+                "unhealthy_since": "2026-12-18T11:00:00+00:00",
+                "message": "",
+                "incident": incident.to_dict(),
+            }
+        }
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1", apps=("redis",)))  # membership known: single-unit
+
+        # The report is not on disk yet (a transient read failure): the call
+        # must not be attempted, and the pending flag must stay set so a later
+        # cycle can retry it once the report exists.
+        with mock.patch.object(JaimeCharm, "_run_mode_logic") as run:
+            h.charm._resume_pending_auto_suggests()
+        assert run.call_count == 0
+        assert h.charm._status_tracker.current_incident("postgresql/0").get("pending_auto_suggest") is True
+
+        # The report appears: the deferred call is now made and the flag clears.
+        report_dir = tmp_path / "reports"
+        report_dir.mkdir(exist_ok=True)
+        (report_dir / "missing.md").write_text("report body")
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()) as run2:
+            h.charm._resume_pending_auto_suggests()
+        assert run2.call_count == 1
+        assert not h.charm._status_tracker.current_incident("postgresql/0").get("pending_auto_suggest")
+
+    def test_stuck_in_progress_claim_is_never_auto_retried(self, tmp_path):
+        # A crash (or a lost leadership) between the claim save and the "done"
+        # save leaves call_state=in_progress. Even much later, this must not be
+        # auto-retried: the provider call may already have succeeded.
+        h, rel = self._leader_with_open_entry(tmp_path)
+        entries = entries_of(h)
+        entries["postgresql"]["call_state"] = "in_progress"
+        h.update_relation_data(rel, "jaime", {"aggregate": json.dumps(entries)})
+
+        with mock.patch.object(JaimeCharm, "_run_mode_logic") as run:
+            h.charm._aggregate()
+        assert run.call_count == 0
+        assert entries_of(h)["postgresql"]["call_state"] == "in_progress"
+
+        # It is visible, so an operator can notice and recover it.
+        records = json.loads(h.run_action("show-status").results["result"])
+        [record] = [r for r in records if r.get("cluster")]
+        assert record["call-state"] == "in_progress"
+
+        # reset is the explicit recovery: it closes the entry outright.
+        h.run_action("reset")
+        assert entries_of(h)["postgresql"]["closed_at"] is not None
 
 
 class TestSharedVisibility:
@@ -592,6 +727,41 @@ class TestSharedVisibility:
         h.update_relation_data(rel, "jaime", {"leader": "jaime/1", "aggregate": json.dumps({"postgresql": entry})})
         records = json.loads(h.run_action("list-incidents").results["result"])
         assert records == []
+
+    def test_list_incidents_keeps_overwritten_episode_as_history(self, tmp_path):
+        # Entries hold one record per application: once a prior episode closes
+        # and a new one opens for the same app, the old entry is overwritten.
+        # Its audit rows must still surface the closed episode.
+        h, rel = self._leader_with_aggregate(tmp_path)
+        first_id = entries_of(h)["postgresql"]["incident"]["id"]
+
+        # The first episode recovers.
+        h.charm._status_tracker._state = {}
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        h.charm._publish_cluster_state()
+        h.charm._aggregate()
+        assert entries_of(h)["postgresql"]["closed_at"] is not None
+
+        # A new episode opens for the same application, overwriting the entry.
+        seed_incident(h, "postgresql/0", "a2")
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        h.charm._publish_cluster_state()
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            h.charm._aggregate()
+        second_id = entries_of(h)["postgresql"]["incident"]["id"]
+        assert second_id != first_id
+
+        records = json.loads(h.run_action("list-incidents").results["result"])
+        ids = {r["incident_id"] for r in records}
+        assert first_id in ids  # historical, read back from the audit log
+        assert second_id in ids  # live, from the shared aggregate entry
+        [second_record] = [r for r in records if r["incident_id"] == second_id]
+        assert second_record["cluster"] is True
+
+        # A follower never sees either, live or historical.
+        h.set_leader(False)
+        follower_records = json.loads(h.run_action("list-incidents").results["result"])
+        assert not any(r["incident_id"] in (first_id, second_id) for r in follower_records)
 
 
 class TestAggregateAmbiguity:
@@ -655,3 +825,14 @@ class TestAggregateAmbiguity:
         with pytest.raises(ActionFailed) as exc:
             h.run_action("ask", params={"question": "why", "incident-id": "agg-777"})
         assert "incident-id=agg-777" in str(exc.value)
+
+    def test_get_suggestion_unknown_incident_id_fails(self, tmp_path):
+        # An explicit id that names neither an open aggregate nor a matching
+        # per-unit incident must fail, not silently serve an unrelated one.
+        h, _rel = make_harness(tmp_path, peers=[], leader=True)
+        seed_incident(h, "postgresql/0", "a")
+        h.update_config({"mode": "suggest"})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic") as run, pytest.raises(ActionFailed) as exc:
+            h.run_action("get-suggestion", params={"incident-id": "does-not-exist"})
+        assert "does-not-exist" in str(exc.value)
+        assert run.call_count == 0

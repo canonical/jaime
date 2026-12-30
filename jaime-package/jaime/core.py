@@ -215,6 +215,16 @@ class CoreMixin(ActionsMixin):
         """Incident records for the shared aggregate entries (leader only)."""
         return []
 
+    def _aggregate_live_incident_ids(self) -> set:
+        """Incident ids of the currently tracked aggregate entries; ``set()`` by default.
+
+        One entry is kept per monitored application, open or closed, until the
+        next episode overwrites it. ``list-incidents`` uses this to tell a
+        historical, overwritten episode (only on the audit log) from the one
+        :meth:`_aggregate_incident_records` already reports fresh.
+        """
+        return set()
+
     def _reset_cluster_state(self) -> None:
         """Retire this unit's shared cluster state on ``reset``; a no-op by default."""
         return None
@@ -583,12 +593,15 @@ class CoreMixin(ActionsMixin):
             if not self._auto_suggest_enabled(unit_name):
                 # Still unknown, or genuinely multi-unit: keep deferring.
                 continue
-            updated = incident.with_pending_auto_suggest(False)
-            self._status_tracker.update_incident(unit_name, updated.to_dict())
-            report_content, error = self._read_report(updated.to_dict())
+            # The flag is cleared only once the report has actually been read, so
+            # a transient read failure leaves the call pending for a later retry
+            # instead of discarding it permanently.
+            report_content, error = self._read_report(incident_dict)
             if error:
                 logger.warning("could not resume deferred suggestion for %s: %s", unit_name, error)
                 continue
+            updated = incident.with_pending_auto_suggest(False)
+            self._status_tracker.update_incident(unit_name, updated.to_dict())
             suggestion = self._run_mode_logic(report_content, block_on_error=False)
             if suggestion is not None:
                 self._store_suggestion(unit_name, updated.to_dict(), suggestion)
