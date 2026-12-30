@@ -6,7 +6,7 @@ myst-parser~=4.0    # v5.0.0 causes version conflicts
 # canonical-sphinx leaves linkify-it-py unpinned; v3.0.0 removed
 # LinkifyIt.pretest(), which the default-enabled MyST linkify extension still
 # calls. Stay on the 2.x line myst-parser's own linkify extra expects.
-linkify-it-py~=2.0
+linkify-it-py~=3.0
 sphinx-autobuild
 sphinx-design==0.6.1
 sphinx-notfound-page~=1.1
