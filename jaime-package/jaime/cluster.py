@@ -196,12 +196,25 @@ def _cap(items, limit: int) -> list:
     return list(items or [])[:limit]
 
 
+def _redact_lines(lines) -> list:
+    """Redact a complete line list as one block, before it is filtered or capped.
+
+    Redacting only after capping can sever a multiline secret's BEGIN/END marker,
+    leaving the remainder unrecognisable and published unredacted. Joining the
+    full list first keeps the block intact; the split-back preserves line count.
+    """
+    lines = list(lines or [])
+    if not lines:
+        return []
+    return redact_text("\n".join(lines)).split("\n")
+
+
 def _plan_section(context: dict, key: str):
     return (context.get("plan_results") or {}).get(key)
 
 
 def _errors(context: dict) -> list:
-    lines = context.get("unit_logs") or []
+    lines = _redact_lines(context.get("unit_logs") or [])
     matches = [line for line in lines if "ERROR" in line.upper() or "WARNING" in line.upper()]
     # De-duplicate structural repeats, then collapse a burst of identical
     # messages to a single ``×N`` timeline entry.
@@ -209,7 +222,7 @@ def _errors(context: dict) -> list:
 
 
 def _journal(context: dict) -> list:
-    return compact_log_lines(context.get("journal") or [])[-_CAP_T1_JOURNAL:]
+    return compact_log_lines(_redact_lines(context.get("journal") or []))[-_CAP_T1_JOURNAL:]
 
 
 def _failed_systemd(context: dict) -> list:
@@ -235,7 +248,7 @@ def _failed_snap(context: dict) -> tuple[list, dict]:
     services = _cap(snap.get("failed_services") or [], _CAP_T1_SYSTEMD)
     logs = {}
     for service, lines in sorted((snap.get("logs") or {}).items())[:_CAP_T1_SNAP_LOGS]:
-        logs[service] = _cap(lines, _CAP_T1_SNAP_LOGS)
+        logs[service] = _cap(_redact_lines(lines), _CAP_T1_SNAP_LOGS)
     return services, logs
 
 
@@ -301,15 +314,15 @@ def _health_commands(context: dict) -> list:
             {
                 "command": item.get("command", ""),
                 "returncode": item.get("returncode", 0),
-                "stdout": _cap((item.get("stdout") or "").splitlines(), _CAP_T3_PREVIEW),
-                "stderr": _cap((item.get("stderr") or "").splitlines(), _CAP_T3_PREVIEW),
+                "stdout": _cap(_redact_lines((item.get("stdout") or "").splitlines()), _CAP_T3_PREVIEW),
+                "stderr": _cap(_redact_lines((item.get("stderr") or "").splitlines()), _CAP_T3_PREVIEW),
             }
         )
     return out
 
 
 def _digest(lines) -> dict:
-    lines = list(lines or [])
+    lines = _redact_lines(lines)
     return {"count": len(lines), "preview": _cap(lines, _CAP_T3_PREVIEW)}
 
 
@@ -318,6 +331,7 @@ def _firewall(context: dict) -> dict:
     lines = []
     for key in ("iptables", "ufw", "nftables"):
         lines.extend(fw.get(key) or [])
+    lines = _redact_lines(lines)
     return {"count": len(lines), "preview": _cap(lines, _CAP_T3_PREVIEW)}
 
 

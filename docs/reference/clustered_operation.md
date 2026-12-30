@@ -31,6 +31,10 @@ peer relation and keeps per-unit behaviour.
   evidence plus the peers' published evidence, and records the suggestion and
   its usage in the entry. Followers never make an automatic call for an
   application watched by more than one unit.
+- The call is **claimed** in the shared entry before the provider is invoked, so
+  a crash or a leader change between the call and the save does not duplicate it;
+  an interrupted claim is retried only after a timeout. The report is rebuilt
+  whenever a member's evidence or staleness changes, without a second call.
 - A single-unit application is unchanged: its one unit makes its own automatic
   call as before.
 
@@ -60,6 +64,16 @@ id; without one the id is omitted and the leader resolves its single open
 aggregate. A single-unit application's incidents are unaffected — those actions
 behave exactly as before.
 
+When more than one aggregate incident is open, name one with `incident-id` —
+`get-suggestion` now takes it too, alongside `ask` and `list-suggestions`. A
+no-id request with several open aggregates fails as ambiguous rather than falling
+through to a per-unit answer.
+
+`reset` on the leader also closes its open aggregate entries, so a reset does not
+leave the shared entry in `show-status` or as the target of `get-suggestion`.
+`list-incidents` lists the leader's shared entries and ignores the local per-unit
+records of cluster incidents, so the aggregate view follows the current leader.
+
 ## Limitations
 
 - Clustering needs no controller credentials: it uses the `cluster` peer
@@ -79,8 +93,9 @@ behave exactly as before.
   is made for the same episode.
 - While a peer has not published its state yet, the application is treated as
   possibly multi-unit, so the automatic call is deferred rather than risking a
-  second call once the peer's membership is known. A peer that never publishes
-  keeps this application's automatic call deferred.
+  second call once the peer's membership is known. It resumes once membership
+  becomes known (the peer publishes, or the application resolves to single-unit);
+  a peer that never publishes keeps it deferred.
 
 ## Same-machine deduplication
 

@@ -151,8 +151,14 @@ def _read_incident_events(path: str, unit: str, by_id: dict[str, dict]) -> None:
                         "opened_at": "",
                         "report_path": "",
                         "closed_at": None,
+                        "cluster": False,
                     },
                 )
+                # Cluster events are only this unit's local record of the shared
+                # aggregate the leader owns; the flag lets callers list the live
+                # shared entry instead of whichever unit wrote the audit rows.
+                if event.get("cluster"):
+                    record["cluster"] = True
                 kind = event.get("event")
                 if kind == "incident-start":
                     record["workload"] = event.get("workload", "")

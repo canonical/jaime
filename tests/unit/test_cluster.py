@@ -122,6 +122,24 @@ class TestBuildEvidence:
         assert "MIIEvQIBADANBgkq" not in blob
         assert "[REDACTED]" in blob
 
+    def test_long_multiline_secret_redacted_before_capping(self):
+        # A key longer than the per-section line caps must still be scrubbed:
+        # redacting after capping severs the BEGIN/END markers and leaks the body.
+        key_lines = (
+            ["-----BEGIN PRIVATE KEY-----"] + [f"MIIEline{i}" for i in range(60)] + ["-----END PRIVATE KEY-----"]
+        )
+        context = _context()
+        context["plan_results"]["health_commands"] = {
+            "type": "plan",
+            "items": [{"command": "cat key", "returncode": 0, "stdout": "\n".join(key_lines), "stderr": ""}],
+        }
+        context["unit_logs"] = [f"2026-12-17 10:00:00 ERROR {line}" for line in key_lines]
+        context["journal"] = [f"2026-12-17 10:00:00 WARNING {line}" for line in key_lines]
+        blob = serialize(bound_evidence(build_evidence("jaime/0", "nova", context)))
+        assert "MIIEline0" not in blob
+        assert "MIIEline59" not in blob
+        assert "[REDACTED]" in blob
+
     def test_empty_context_is_safe(self):
         assert build_evidence("jaime/0", "nova", {})["version"] == PAYLOAD_VERSION
 

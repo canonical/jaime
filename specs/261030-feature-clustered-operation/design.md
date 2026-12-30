@@ -218,8 +218,11 @@ timeline; across peers the leader collapses identical status messages
 
 Capping: a per-section cap plus a total payload budget, with deterministic
 degradation — drop Tier 3, then Tier 2 (naming each), then cap Tier 1. It never
-fails; every cut is marked. The payload is **redacted** before serialization
-(same rule as the report), so no secret reaches the databag.
+fails; every cut is marked. Redaction runs on each section's complete text
+**before** it is filtered or capped, not only on the final bounded payload: a cap
+or line truncation applied first can sever a multiline secret's BEGIN/END marker,
+leaving the remainder unrecognisable. The bounded payload is redacted again
+before serialization, so no secret reaches the databag.
 
 Lifecycle: state is published every cycle; the evidence digest is published
 only while the unit has an open incident, and only when it changed (hash-gated),
@@ -327,16 +330,30 @@ name. The entry holds:
 | `leader` | the owning unit's name, published so followers can name it |
 | `suggestion` | the generated suggestion, redacted and bounded, or absent |
 | `usage` | the token/cost record of the one call, or absent |
+| `call_state` | `pending` / `in_progress` / `done`: the automatic call's claim state |
+| `call_claimed_at` | when an `in_progress` claim was written, for retrying an interrupted attempt |
+| `members_hash` | hash of the report's inputs (members, evidence hashes, staleness) |
 
 The per-unit payloads of Decision 6 stay in each **unit** databag; this entry is
 separate and application-scoped, so it is not multiplied by the peer count.
 
 Lifecycle: the entry opens when at least one member is unhealthy, transitions
 from `single` to `cluster` when a second member goes unhealthy, and closes when
-no member still has an open incident for the application. Because it lives in the
-application databag it survives a leader re-election (requirement: a cluster
-incident survives a leader change), and every peer can read it — the trust
-boundary is the Jaime application's own units.
+no member still has an open incident for the application — a temporary drop in
+the watcher set (a peer leaving the relation) does not close it, so it is not
+reopened and re-called. Because it lives in the application databag it survives a
+leader re-election (requirement: a cluster incident survives a leader change), and
+every peer can read it — the trust boundary is the Jaime application's own units.
+
+The single automatic call is **claimed before the provider is invoked**: the
+leader sets `call_state=in_progress` with `call_claimed_at` and persists it to the
+databag, then calls, then records `done`. A crash or a leadership loss between the
+call and the save leaves an `in_progress` claim; a later cycle re-attempts only
+once the claim is older than a fixed timeout, so an interrupted attempt is retried
+but a completed one is not repeated. Report creation failing is distinct from a
+completed attempt: while the report is missing the claim stays `pending` and the
+call is made once the report is written. The report is rewritten whenever
+`members_hash` changes — members, evidence or staleness — without a second call.
 
 Rejected:
 
@@ -357,6 +374,19 @@ its own per-unit state alone and does not render the aggregate entry.
 A follower still reads the application databag, but only to answer one question:
 *is this incident leader-owned, and who is the leader?* — which it needs to
 reject a write action (Decision 11). It does not expose aggregate content.
+
+`get-suggestion` accepts an optional `incident-id` (as `ask` and
+`list-suggestions` already do) to name one aggregate when more than one is open.
+Without an id, more than one open aggregate is reported as **ambiguous** rather
+than silently falling through to per-unit handling, which could make an extra
+call; `ask` and `list-suggestions` treat the same no-id case the same way.
+
+`reset` on the leader also closes every open aggregate entry (reason `manual
+reset`) and republishes its own unit state, so a reset does not leave the shared
+entry open in `show-status` or as the target of `get-suggestion`. `list-incidents`
+drops the local `cluster` audit rows and merges the leader's shared entries, so
+the aggregate view follows the current leader rather than whichever unit happened
+to write the rows.
 
 Rejected:
 
@@ -448,6 +478,12 @@ entry references it. If the Juju leader were `jaime/0`, ownership would follow
   per application rather than once per peer; its suggestion is redacted and
   bounded before it is written, and the follower rejection message of Decision 11
   carries no report content or secret.
+- The call claim removes the duplicate-call window on a crash or a leadership
+  loss between the provider call and the save, but Juju gives no atomic
+  leader-and-databag transaction: a crash in the instant between writing the
+  `in_progress` claim and invoking the provider can still leave a claim that a
+  successor re-attempts after the timeout. The residual window is that instant,
+  not the whole call.
 
 ## Edge cases
 

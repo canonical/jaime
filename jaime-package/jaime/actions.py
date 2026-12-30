@@ -99,15 +99,23 @@ class ActionsMixin:
             params = f"incident-id={aggregate_id} {params}".strip()
         return self._redirect_message(verb, action, app_of(unit_name), short_id, leader, params)
 
-    def _single_open_aggregate(self):
-        """The leader's single open aggregate entry, or None when there are none or several.
+    def _open_aggregate_target(self):
+        """The leader's single open aggregate, and whether the request is ambiguous.
 
-        The leader answers ``get-suggestion``/``ask``/``list-suggestions`` for an
-        aggregate incident without an explicit id (Decision 8), so the three
-        actions resolve the same target the same way.
+        Returns ``(entry, ambiguous)``: ``entry`` is the one open aggregate or
+        ``None``; ``ambiguous`` is true when more than one is open, so a caller
+        without an explicit id can fail clearly instead of silently falling
+        through to per-unit handling (which could make an extra call). A follower
+        has no open aggregates, so both are ``(None, False)``.
         """
         aggregates = self._aggregate_open()
-        return aggregates[0] if len(aggregates) == 1 else None
+        if len(aggregates) == 1:
+            return aggregates[0], False
+        return None, len(aggregates) > 1
+
+    def _ambiguous_aggregate_message(self) -> str:
+        ids = ", ".join((entry.get("incident") or {}).get("id", "") for entry in self._aggregate_open())
+        return f"several open aggregate incidents, pass incident-id (one of: {ids})"
 
     def _on_action_show_status(self, event):
         """Return the current monitoring state for every monitored unit.
@@ -178,13 +186,39 @@ class ActionsMixin:
         additional_context = event.params.get("additional-context", "")
         force = bool(event.params.get("force", False))
         context_hash = hashlib.sha256(additional_context.encode()).hexdigest() if additional_context else ""
+        incident_id = (event.params.get("incident-id") or "").strip()
 
-        # On the leader, an open aggregate entry takes precedence: that is where
-        # a multi-unit application's one call and its suggestion live.
-        aggregate = self._single_open_aggregate()
-        if aggregate is not None:
-            self._serve_aggregate_suggestion(event, aggregate, additional_context, force, context_hash)
-            return
+        # An explicit aggregate id names the leader's cluster incident; serve it
+        # there and redirect a follower (Decision 11).
+        if incident_id:
+            entry = self._aggregate_lookup(incident_id)
+            if entry is not None:
+                if not self.unit.is_leader():
+                    event.fail(
+                        self._redirect_message(
+                            "get a suggestion",
+                            "get-suggestion",
+                            entry.get("app", ""),
+                            incident_id[:8],
+                            entry.get("leader", ""),
+                            f"incident-id={incident_id}",
+                        )
+                    )
+                    return
+                self._serve_aggregate_suggestion(event, entry, additional_context, force, context_hash)
+                return
+
+        # Without an id, an open aggregate entry takes precedence: that is where a
+        # multi-unit application's one call and its suggestion live. More than one
+        # is ambiguous and must not fall through to a per-unit call.
+        if not incident_id:
+            aggregate, ambiguous = self._open_aggregate_target()
+            if aggregate is not None:
+                self._serve_aggregate_suggestion(event, aggregate, additional_context, force, context_hash)
+                return
+            if ambiguous:
+                event.fail(self._ambiguous_aggregate_message())
+                return
 
         open_incidents = self._status_tracker.incidents()
         if not open_incidents:
@@ -430,18 +464,22 @@ class ActionsMixin:
                             entry.get("app", ""),
                             incident_id[:8],
                             entry.get("leader", ""),
-                            f'question="{question}"',
+                            f'incident-id={incident_id} question="{question}"',
                         )
                     )
                     return
                 self._ask_aggregate(event, entry, question)
                 return
 
-        # Without an explicit id, the leader answers for its open aggregate entry.
+        # Without an explicit id, the leader answers for its single open aggregate;
+        # more than one is ambiguous and must not fall through to per-unit.
         if not incident_id:
-            aggregate = self._single_open_aggregate()
+            aggregate, ambiguous = self._open_aggregate_target()
             if aggregate is not None:
                 self._ask_aggregate(event, aggregate, question)
+                return
+            if ambiguous:
+                event.fail(self._ambiguous_aggregate_message())
                 return
 
         # An explicit id may name a closed incident (follow-up after recovery);
@@ -687,6 +725,7 @@ class ActionsMixin:
         rotate_audit_log(audit_path)
 
         self._status_tracker.reset()
+        self._reset_cluster_state()
         self.unit.status = ActiveStatus(self._ready_message())
         logger.info("status state cleared")
         event.set_results({"result": "status state cleared"})
@@ -696,10 +735,18 @@ class ActionsMixin:
 
         Correlates ``incident-start`` / ``report-generated`` /
         ``incident-closed`` events by incident id, with an optional ``unit``
-        filter. Tolerates a missing or malformed log. The result is a JSON
-        array under ``result`` because Juju action results are a flat map of
-        scalars.
+        filter. Local ``cluster`` audit rows are dropped and the leader's shared
+        aggregate entries are merged in instead, so a leader change does not
+        move the aggregate view to whichever unit happened to write the rows.
+        Tolerates a missing or malformed log. The result is a JSON array under
+        ``result`` because Juju action results are a flat map of scalars.
         """
         unit = event.params.get("unit", "").strip()
-        incidents = list_incidents(self.model.config.get("audit-log-path", ""), unit=unit)
+        incidents = [r for r in list_incidents(self.model.config.get("audit-log-path", "")) if not r.get("cluster")]
+        aggregates = self._aggregate_incident_records()
+        if unit:
+            incidents = [r for r in incidents if r.get("unit") == unit]
+            aggregates = [r for r in aggregates if r.get("unit") == unit]
+        incidents = incidents + aggregates
+        incidents.sort(key=lambda r: r.get("opened_at") or "", reverse=True)
         event.set_results({"result": json.dumps(incidents, indent=2)})

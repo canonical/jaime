@@ -15,18 +15,31 @@ Decisions it implements are in ``specs/261030-feature-clustered-operation/``
 (Decisions 3, 6, 8 and 9).
 """
 
+import hashlib
+import json
 import logging
 
 from jaime.cluster import is_stale
 from jaime.incident import Incident
 from jaime.redact import redact_text
 from jaime.report import render_app_level_sections
-from jaime.timeutil import utc_now_iso
+from jaime.timeutil import parse_ts, utc_now, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
 MODE_SINGLE = "single"
 MODE_CLUSTER = "cluster"
+
+# The aggregate's automatic-call state machine (Decision 9, #review). The claim
+# is persisted before the provider call, so a crash or a lost leadership between
+# the call and the save does not silently allow a second call.
+CALL_STATE_PENDING = "pending"
+CALL_STATE_IN_PROGRESS = "in_progress"
+CALL_STATE_DONE = "done"
+
+# A claim older than this may be re-attempted: a successor treats an interrupted
+# attempt as abandoned. Comfortably above the remote provider's call timeout.
+CALL_CLAIM_TIMEOUT_MINUTES = 15
 
 
 def mode_for(member_count: int) -> str:
@@ -45,9 +58,12 @@ def entry_new(app: str, leader: str, members: list[dict], opened_at: str = "") -
         "members": member_map,
         "incident": incident.to_dict(),
         "report_file": "",
+        "members_hash": "",
         "opened_at": opened_at or utc_now_iso(),
         "updated_at": opened_at or utc_now_iso(),
         "closed_at": None,
+        "call_state": CALL_STATE_PENDING,
+        "call_claimed_at": "",
         "reported": False,
         "ai_error": "",
     }
@@ -56,6 +72,52 @@ def entry_new(app: str, leader: str, members: list[dict], opened_at: str = "") -
 def member_map(members: list[dict]) -> dict:
     """``{jaime_unit: per_unit_incident_id}`` for the aggregate entry."""
     return {member["jaime_unit"]: member["per_unit_incident_id"] for member in members}
+
+
+def members_fingerprint(members: list[dict]) -> str:
+    """A stable hash of the report's inputs, so it is rebuilt only when they change.
+
+    Member incident ids alone do not change when a peer's evidence or stale label
+    does, so the fingerprint includes the evidence hash and the stale flag.
+    """
+    payload = [
+        {
+            "jaime_unit": member.get("jaime_unit", ""),
+            "monitored_unit": member.get("monitored_unit", ""),
+            "workload": member.get("workload", ""),
+            "status_message": member.get("status_message", ""),
+            "per_unit_incident_id": member.get("per_unit_incident_id", ""),
+            "stale": bool(member.get("stale")),
+            "evidence_hash": (member.get("evidence") or {}).get("hash", ""),
+        }
+        for member in members
+    ]
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def call_is_due(entry: dict, now=None, timeout_minutes: int = CALL_CLAIM_TIMEOUT_MINUTES) -> bool:
+    """Whether the leader should attempt the aggregate's automatic call this cycle.
+
+    ``pending`` is due; ``done`` is not; ``in_progress`` is due again only once
+    its claim is older than ``timeout_minutes`` (a crash between the provider
+    call and the save). A closed entry is never due.
+    """
+    if not entry or entry.get("closed_at") is not None:
+        return False
+    state = entry.get("call_state")
+    if state is None:
+        # Entry written before ``call_state`` existed: ``reported`` means the
+        # call was already attempted.
+        return not entry.get("reported", False)
+    if state == CALL_STATE_DONE:
+        return False
+    if state == CALL_STATE_IN_PROGRESS:
+        ts = parse_ts(entry.get("call_claimed_at", ""))
+        if ts is None:
+            return True
+        return ((now or utc_now()) - ts).total_seconds() > timeout_minutes * 60
+    return True
 
 
 def build_members(app: str, states: dict, evidences: dict, failure_timeout_minutes: int, now) -> list[dict]:

@@ -3,11 +3,17 @@
 import datetime
 
 from jaime.aggregate import (
+    CALL_CLAIM_TIMEOUT_MINUTES,
+    CALL_STATE_DONE,
+    CALL_STATE_IN_PROGRESS,
+    CALL_STATE_PENDING,
     MODE_CLUSTER,
     MODE_SINGLE,
     build_members,
+    call_is_due,
     entry_new,
     member_map,
+    members_fingerprint,
     mode_for,
     render_cluster_report,
 )
@@ -139,3 +145,38 @@ class TestRenderClusterReport:
         report = render_cluster_report(entry, [], app_level)
         assert "Application-level evidence" in report
         assert "port" in report
+
+
+class TestCallLifecycle:
+    def _entry(self, **overrides):
+        entry = entry_new("postgresql", "jaime/0", [{"jaime_unit": "jaime/0", "per_unit_incident_id": "a"}])
+        entry.update(overrides)
+        return entry
+
+    def test_new_entry_is_pending_and_due(self):
+        entry = self._entry()
+        assert entry["call_state"] == CALL_STATE_PENDING
+        assert call_is_due(entry, _NOW) is True
+
+    def test_done_entry_not_due(self):
+        assert call_is_due(self._entry(call_state=CALL_STATE_DONE), _NOW) is False
+
+    def test_in_progress_due_only_after_claim_timeout(self):
+        entry = self._entry(call_state=CALL_STATE_IN_PROGRESS, call_claimed_at=_NOW.isoformat())
+        assert call_is_due(entry, _NOW) is False
+        later = _NOW + datetime.timedelta(minutes=CALL_CLAIM_TIMEOUT_MINUTES + 1)
+        assert call_is_due(entry, later) is True
+
+    def test_closed_entry_never_due(self):
+        assert call_is_due(self._entry(closed_at=_NOW.isoformat()), _NOW) is False
+
+    def test_legacy_entry_uses_reported_flag(self):
+        # Entries written before call_state existed: reported means attempted.
+        assert call_is_due({"reported": True}, _NOW) is False
+        assert call_is_due({"reported": False}, _NOW) is True
+
+    def test_fingerprint_changes_with_evidence_and_stale(self):
+        base = [{"jaime_unit": "jaime/0", "per_unit_incident_id": "a", "evidence": {"hash": "h1"}, "stale": False}]
+        assert members_fingerprint(base) == members_fingerprint([dict(base[0])])
+        assert members_fingerprint(base) != members_fingerprint([{**base[0], "evidence": {"hash": "h2"}}])
+        assert members_fingerprint(base) != members_fingerprint([{**base[0], "stale": True}])

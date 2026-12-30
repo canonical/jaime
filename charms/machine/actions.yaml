@@ -7,6 +7,10 @@ generate-report:
 get-suggestion:
   description: "Return the AI suggestion for the current open incident. Fails if no incident is open or no suggestion has been generated yet."
   params:
+    incident-id:
+      type: string
+      default: ""
+      description: "Cluster incident to target when more than one aggregate incident is open. Empty uses the single open aggregate or the open per-unit incident."
     additional-context:
       type: string
       default: ""

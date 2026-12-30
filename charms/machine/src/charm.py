@@ -13,7 +13,17 @@ from ops.hookcmds import goal_state
 from ops.main import main
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, ModelError
 
-from jaime.aggregate import build_members, entry_new, member_map, mode_for, render_cluster_report
+from jaime.aggregate import (
+    CALL_STATE_DONE,
+    CALL_STATE_IN_PROGRESS,
+    build_members,
+    call_is_due,
+    entry_new,
+    member_map,
+    members_fingerprint,
+    mode_for,
+    render_cluster_report,
+)
 from jaime.cluster import (
     bound_evidence,
     build_evidence,
@@ -644,40 +654,52 @@ class JaimeCharm(CoreMixin, CharmBase):
             return ""
         return path
 
-    def _make_cluster_call(self, app: str, entry: dict, members: list, now_iso: str) -> None:
-        """Write the cluster report and make the one automatic call for the entry."""
+    def _write_cluster_report_for_entry(self, app: str, entry: dict, members: list, now_iso: str, reason: str) -> None:
+        """Render and write the entry's report, audit it, and record the file name.
+
+        On failure ``report_file`` is left unset, so the provider call is not
+        attempted and the next cycle retries the write: the call reads the report
+        from disk, so the report must exist first.
+        """
         path = self._write_cluster_report(entry, members)
-        entry["report_file"] = os.path.basename(path) if path else ""
-        incident_id = (entry.get("incident") or {}).get("id", "")
+        if not path:
+            return
+        entry["report_file"] = os.path.basename(path)
         self._audit(
-            "incident-start",
+            "report-generated",
             now_iso,
             unit=self.unit.name,
             cluster=True,
             app=app,
-            incident_id=incident_id,
-            workload=entry.get("mode", ""),
-            members=sorted(entry.get("members") or {}),
+            incident_id=(entry.get("incident") or {}).get("id", ""),
+            report_path=path,
+            reason=reason,
         )
-        if path:
-            self._audit(
-                "report-generated",
-                now_iso,
-                unit=self.unit.name,
-                cluster=True,
-                app=app,
-                incident_id=incident_id,
-                report_path=path,
-                reason="open",
-            )
 
-        report_content = ""
-        try:
-            with open(path) as f:
-                report_content = f.read()
-        except OSError:
-            report_content = ""
+    def _entry_members_open(self, entry: dict, states: dict) -> bool:
+        """Whether any recorded member still has an open incident for the entry's app.
 
+        Keeps an open aggregate alive while this holds, so a temporary drop in
+        the watcher set (a peer leaving the relation) does not close it as
+        recovered and then reopen it — a second call for one episode.
+        """
+        app = entry.get("app", "")
+        for jaime_unit, incident_id in (entry.get("members") or {}).items():
+            incident = ((states.get(jaime_unit) or {}).get("open_incidents") or {}).get(app)
+            if incident and incident.get("incident_id") == incident_id:
+                return True
+        return False
+
+    def _make_cluster_call(self, app: str, entry: dict, now_iso: str) -> None:
+        """Perform the entry's one automatic provider call and mark it done.
+
+        The caller has already persisted an ``in_progress`` claim and written the
+        report; the provider reads that stored report, never the live context.
+        ``call_state`` becomes ``done`` whether the call succeeded or errored, so
+        the episode is attempted exactly once.
+        """
+        incident_id = (entry.get("incident") or {}).get("id", "")
+        report_content = self._aggregate_report_content(entry)
         suggestion = self._run_mode_logic(report_content, block_on_error=False) if report_content else None
         if suggestion is not None:
             incident = Incident.from_dict(entry["incident"]).append_turn(Turn.from_suggestion(suggestion))
@@ -695,16 +717,20 @@ class JaimeCharm(CoreMixin, CharmBase):
                 turn_id=turn.id,
                 usage=usage,
             )
-        else:
-            if self._last_ai_error:
-                entry["ai_error"] = self._last_ai_error
+        elif self._last_ai_error:
+            entry["ai_error"] = self._last_ai_error
+        entry["call_state"] = CALL_STATE_DONE
         entry["reported"] = True
+        entry["updated_at"] = now_iso
 
     def _aggregate(self) -> None:
         """Leader only: keep one aggregate entry per monitored application and make its call.
 
         Runs every monitoring cycle; reads whatever the peers have currently
-        published (Decision 3, no wait) and marks stale peers in the report.
+        published (Decision 3, no wait) and marks stale peers in the report. The
+        report is rebuilt whenever its inputs change, and the automatic call is
+        claimed in the databag before the provider is invoked, so a crash or a
+        leadership change between the call and the save cannot duplicate it.
         """
         relation = self._cluster_relation()
         if relation is None or not self.unit.is_leader():
@@ -726,7 +752,9 @@ class JaimeCharm(CoreMixin, CharmBase):
             members = build_members(app, states, evidences, failure_timeout, now) if len(watchers) >= 2 else []
             entry = entries.get(app)
             if not members:
-                if entry and entry.get("closed_at") is None:
+                # Only close when the recorded members have really recovered; a
+                # temporary loss of watchers must not close a still-open episode.
+                if entry and entry.get("closed_at") is None and not self._entry_members_open(entry, states):
                     entry["closed_at"] = now_iso
                     entry["updated_at"] = now_iso
                     entries[app] = entry
@@ -745,27 +773,51 @@ class JaimeCharm(CoreMixin, CharmBase):
 
             members_map = member_map(members)
             mode = mode_for(len(members_map))
+            fingerprint = members_fingerprint(members)
             if entry is None or entry.get("closed_at") is not None:
                 entry = entry_new(app, self.unit.name, members, now_iso)
+                entry["members_hash"] = fingerprint
                 entries[app] = entry
-                self._make_cluster_call(app, entry, members, now_iso)
                 changed = True
+                self._audit(
+                    "incident-start",
+                    now_iso,
+                    unit=self.unit.name,
+                    cluster=True,
+                    app=app,
+                    incident_id=(entry.get("incident") or {}).get("id", ""),
+                    workload=entry.get("mode", ""),
+                    members=sorted(members_map),
+                )
+                self._write_cluster_report_for_entry(app, entry, members, now_iso, "open")
             elif (
                 entry.get("members") != members_map
                 or entry.get("mode") != mode
                 or entry.get("leader") != self.unit.name
+                or entry.get("members_hash") != fingerprint
                 or not self._aggregate_report_content(entry)
             ):
-                # Members, mode, ownership or a missing report (a new leader's
-                # disk has none) all require the report to be rewritten; only the
-                # automatic call itself is one-per-episode, never re-made here.
+                # Members, mode, ownership, changed evidence/staleness or a
+                # missing report all require a rewrite; the automatic call itself
+                # is one-per-episode and is never triggered from here.
                 entry["members"] = members_map
                 entry["mode"] = mode
                 entry["leader"] = self.unit.name
+                entry["members_hash"] = fingerprint
                 entry["updated_at"] = now_iso
-                path = self._write_cluster_report(entry, members)
-                if path:
-                    entry["report_file"] = os.path.basename(path)
+                entries[app] = entry
+                changed = True
+                self._write_cluster_report_for_entry(app, entry, members, now_iso, "refresh")
+
+            # Automatic call: claim in the databag before invoking the provider.
+            # The report must exist first; a failed write leaves the call pending
+            # and it is attempted once the write succeeds.
+            if call_is_due(entry, now) and self._aggregate_report_content(entry):
+                entry["call_state"] = CALL_STATE_IN_PROGRESS
+                entry["call_claimed_at"] = now_iso
+                entries[app] = entry
+                self._save_aggregate_entries(entries)
+                self._make_cluster_call(app, entry, now_iso)
                 entries[app] = entry
                 changed = True
 
@@ -773,8 +825,19 @@ class JaimeCharm(CoreMixin, CharmBase):
             self._save_aggregate_entries(entries)
 
     def _auto_suggest_enabled(self, unit_name: str) -> bool:
-        """A multi-unit application's automatic call belongs to the leader (Decision 8)."""
-        return not self._app_is_multi_unit(app_of(unit_name))
+        """A multi-unit application's automatic call belongs to the leader (Decision 8).
+
+        Also false while an open aggregate entry exists for the application, so a
+        temporary drop in the watcher set (a peer leaving the relation) does not
+        hand the call back to the per-unit path and duplicate it when the peer
+        returns.
+        """
+        app = app_of(unit_name)
+        if self._app_is_multi_unit(app):
+            return False
+        return not any(
+            entry.get("closed_at") is None for entry in self._aggregate_entries().values() if entry.get("app") == app
+        )
 
     def _leader_redirect(self, unit_name: str, incident: dict):
         """Redirect a follower's action for a leader-owned incident (Decision 11)."""
@@ -823,6 +886,67 @@ class JaimeCharm(CoreMixin, CharmBase):
         entries = self._aggregate_entries()
         entries[entry["app"]] = entry
         self._save_aggregate_entries(entries)
+
+    def _aggregate_incident_records(self) -> list:
+        """Incident records for the shared aggregate entries, shaped like ``list-incidents``.
+
+        Leader-only: the aggregate entry lives in the application databag, so the
+        unit that currently owns it lists it regardless of which unit wrote the
+        audit rows. Included open and closed, so the history survives a leader
+        change and a ``reset``.
+        """
+        if not self.unit.is_leader():
+            return []
+        records = []
+        for entry in self._aggregate_entries().values():
+            incident = entry.get("incident") or {}
+            records.append(
+                {
+                    "incident_id": incident.get("id", ""),
+                    "unit": entry.get("app", ""),
+                    "workload": entry.get("mode", ""),
+                    "status_message": "",
+                    "first_seen": entry.get("opened_at", ""),
+                    "status_since": "",
+                    "opened_at": entry.get("opened_at", ""),
+                    "report_path": entry.get("report_file", ""),
+                    "closed_at": entry.get("closed_at"),
+                    "status": "open" if entry.get("closed_at") is None else "closed",
+                    "cluster": True,
+                }
+            )
+        return records
+
+    def _reset_cluster_state(self) -> None:
+        """Close the leader's open aggregate entries and republish this unit's state.
+
+        ``reset`` clears the local tracker and audit log; the shared application
+        databag is separate, so without this the aggregate would stay open in
+        ``show-status`` and remain the cached target of ``get-suggestion``.
+        """
+        if self.unit.is_leader():
+            entries = self._aggregate_entries()
+            now_iso = utc_now_iso()
+            changed = False
+            for app, entry in entries.items():
+                if entry.get("closed_at") is not None:
+                    continue
+                entry["closed_at"] = now_iso
+                entry["updated_at"] = now_iso
+                changed = True
+                self._audit(
+                    "incident-closed",
+                    now_iso,
+                    unit=self.unit.name,
+                    cluster=True,
+                    app=app,
+                    incident_id=(entry.get("incident") or {}).get("id", ""),
+                    reason="manual reset",
+                    closed_at=now_iso,
+                )
+            if changed:
+                self._save_aggregate_entries(entries)
+        self._publish_cluster_state()
 
     def _aggregate_status_records(self) -> list:
         records = []

@@ -211,6 +211,14 @@ class CoreMixin(ActionsMixin):
         """Usage entries for every aggregate call (leader only)."""
         return []
 
+    def _aggregate_incident_records(self) -> list:
+        """Incident records for the shared aggregate entries (leader only)."""
+        return []
+
+    def _reset_cluster_state(self) -> None:
+        """Retire this unit's shared cluster state on ``reset``; a no-op by default."""
+        return None
+
     def _ready_message(self) -> str:
         """Active-status text, naming the monitored applications when there are any."""
         apps = self._monitored_applications()
@@ -554,6 +562,38 @@ class CoreMixin(ActionsMixin):
         results = [self._process_unit(*observation) for observation in observations]
         if results:
             self.unit.status = max(results, key=self._status_rank)
+        self._resume_pending_auto_suggests()
+
+    def _resume_pending_auto_suggests(self) -> None:
+        """Attempt any automatic suggestion deferred while peer membership was unknown.
+
+        A multi-unit application's automatic call is owned by the leader's
+        aggregate entry (Decision 8). A unit that opened an incident before a peer
+        had published cannot yet know it should defer, so it records the intent;
+        once membership is known — the peer published, or the application resolved
+        to single-unit — this makes the call the per-unit path skipped. Without
+        this the deferral would be permanent (``_open_incident`` is never
+        revisited). Shared by both charms; a no-op on the k8s charm, whose
+        ``_auto_suggest_enabled`` is always true and which never sets the flag.
+        """
+        for unit_name, _entry, incident_dict in self._status_tracker.incidents():
+            incident = Incident.from_dict(incident_dict)
+            if not incident.pending_auto_suggest:
+                continue
+            if not self._auto_suggest_enabled(unit_name):
+                # Still unknown, or genuinely multi-unit: keep deferring.
+                continue
+            updated = incident.with_pending_auto_suggest(False)
+            self._status_tracker.update_incident(unit_name, updated.to_dict())
+            report_content, error = self._read_report(updated.to_dict())
+            if error:
+                logger.warning("could not resume deferred suggestion for %s: %s", unit_name, error)
+                continue
+            suggestion = self._run_mode_logic(report_content, block_on_error=False)
+            if suggestion is not None:
+                self._store_suggestion(unit_name, updated.to_dict(), suggestion)
+            elif self._last_ai_error:
+                self._status_tracker.set_ai_error(unit_name, self._last_ai_error)
 
     def _process_unit(self, unit_name: str, status: str, since_iso: str, message: str = "") -> StatusBase:
         """Drive the incident lifecycle for a single observed unit.
@@ -775,6 +815,13 @@ class CoreMixin(ActionsMixin):
             return BlockedStatus(f"report failed for {unit_name}: {str(e)[:60]}")
 
         incident = incident.with_report(os.path.basename(report_path))
+        # In a multi-unit application the automatic call is owned by the leader's
+        # aggregate entry (Decision 8). If a peer has not published yet,
+        # membership is unknown: record the intent and let a later cycle resume
+        # it, rather than calling here and duplicating once the peer publishes.
+        auto_suggest = self._auto_suggest_enabled(unit_name)
+        if not auto_suggest:
+            incident = incident.with_pending_auto_suggest(True)
         self._log_event(
             logging.INFO,
             "incident-opened",
@@ -801,9 +848,7 @@ class CoreMixin(ActionsMixin):
         self._audit_report(ts, unit_name, incident.id, context, report_path, reason="open")
 
         # Suggest: the provider reads the stored report, never the live context.
-        # In a multi-unit application the automatic call is owned by the leader's
-        # aggregate entry instead (Decision 8), so this unit skips its own.
-        if self._auto_suggest_enabled(unit_name):
+        if auto_suggest:
             with open(report_path) as f:
                 report_content = f.read()
 
