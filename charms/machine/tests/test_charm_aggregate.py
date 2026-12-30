@@ -5,6 +5,7 @@ import unittest.mock as mock
 
 import pytest
 from charm import JaimeCharm
+from ops.model import ActiveStatus, BlockedStatus
 from ops.testing import ActionFailed, Harness
 
 from jaime.incident import Incident, Suggestion, UsageMetadata
@@ -385,6 +386,29 @@ class TestAggregateActionTargeting:
         h.update_config({"mode": "suggest"})
         with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()) as run:
             out = h.run_action("get-suggestion", params={"additional-context": "fresh context"})
+        assert run.call_count == 1
+        assert out.results["cached"] == "false"
+
+    def test_aggregate_get_suggestion_uses_cache_when_report_unchanged(self, tmp_path):
+        h, _aggregate_id = self._leader_with_aggregate(tmp_path)
+        h.update_config({"mode": "suggest"})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()) as run:
+            out = h.run_action("get-suggestion")
+        assert run.call_count == 0
+        assert out.results["cached"] == "true"
+
+    def test_aggregate_get_suggestion_regenerates_after_report_change(self, tmp_path):
+        # The report file name is stable, so the cache must key on the report's
+        # input fingerprint: a refreshed report (members_hash moved) makes the
+        # stored one-shot answer stale.
+        h, _aggregate_id = self._leader_with_aggregate(tmp_path)
+        h.update_config({"mode": "suggest"})
+        rel = h.charm.model.get_relation("cluster")
+        entries = entries_of(h)
+        entries["postgresql"]["members_hash"] = "changed-since-the-answer"
+        h.update_relation_data(rel.id, "jaime", {"aggregate": json.dumps(entries)})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()) as run:
+            out = h.run_action("get-suggestion")
         assert run.call_count == 1
         assert out.results["cached"] == "false"
 
@@ -809,6 +833,37 @@ class TestAggregateAmbiguity:
             h.run_action("get-suggestion")
         assert run.call_count == 0
 
+    def test_list_suggestions_ambiguous_fails_without_id(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        entries = {
+            "postgresql": {
+                "app": "postgresql",
+                "mode": "single",
+                "leader": "jaime/0",
+                "members": {},
+                "incident": {"id": "agg1", "opened_at": "x"},
+                "closed_at": None,
+                "call_state": "done",
+            },
+            "redis": {
+                "app": "redis",
+                "mode": "single",
+                "leader": "jaime/0",
+                "members": {},
+                "incident": {"id": "agg2", "opened_at": "x"},
+                "closed_at": None,
+                "call_state": "done",
+            },
+        }
+        h.update_relation_data(rel, "jaime", {"aggregate": json.dumps(entries)})
+        h.update_config({"mode": "suggest"})
+        with (
+            mock.patch.object(JaimeCharm, "_monitored_applications", return_value=["postgresql", "redis"]),
+            pytest.raises(ActionFailed) as exc,
+        ):
+            h.run_action("list-suggestions")
+        assert "pass incident-id" in str(exc.value)
+
     def test_follower_ask_aggregate_redirect_includes_id(self, tmp_path):
         h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=False)
         set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
@@ -836,3 +891,51 @@ class TestAggregateAmbiguity:
             h.run_action("get-suggestion", params={"incident-id": "does-not-exist"})
         assert "does-not-exist" in str(exc.value)
         assert run.call_count == 0
+
+
+class TestAggregateAiError:
+    """A failed automatic call is surfaced on the leader and cleared on success."""
+
+    def _entry(self, error="AI provider error: boom"):
+        return {
+            "app": "postgresql",
+            "mode": "single",
+            "leader": "jaime/0",
+            "members": {"jaime/0": "a"},
+            "incident": {"id": "agg1", "opened_at": "x"},
+            "closed_at": None,
+            "call_state": "done",
+            "members_hash": "h",
+            "ai_error": error,
+        }
+
+    def test_show_status_exposes_aggregate_ai_error(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        h.update_relation_data(rel, "jaime", {"aggregate": json.dumps({"postgresql": self._entry()})})
+        records = json.loads(h.run_action("show-status").results["result"])
+        cluster = [record for record in records if record.get("cluster")]
+        assert cluster and cluster[0]["ai-error"] == "AI provider error: boom"
+
+    def test_reconcile_blocks_leader_status(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        h.update_relation_data(rel, "jaime", {"aggregate": json.dumps({"postgresql": self._entry()})})
+        h.charm._reconcile_aggregate_status()
+        assert isinstance(h.charm.unit.status, BlockedStatus)
+        assert "boom" in h.charm.unit.status.message
+
+    def test_reconcile_without_error_keeps_status(self, tmp_path):
+        h, _rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        h.charm.unit.status = ActiveStatus("Ready")
+        h.charm._reconcile_aggregate_status()
+        assert isinstance(h.charm.unit.status, ActiveStatus)
+
+    def test_successful_get_suggestion_clears_ai_error(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        h.update_relation_data(rel, "jaime", {"aggregate": json.dumps({"postgresql": self._entry()})})
+        report_dir = tmp_path / "reports"
+        report_dir.mkdir(exist_ok=True)
+        (report_dir / "agg1.md").write_text("report body")
+        h.update_config({"mode": "suggest"})
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            h.run_action("get-suggestion", params={"incident-id": "agg1"})
+        assert not entries_of(h)["postgresql"].get("ai_error")

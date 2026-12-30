@@ -175,6 +175,13 @@ class JaimeCharm(CoreMixin, CharmBase):
             return
         if lower_peer is not None:
             self._report_stand_down(lower_peer)
+            return
+        # The automatic aggregate call runs with the non-blocking error mode, so
+        # its failure would otherwise leave the leader Active with no visible
+        # reason. Reconcile it into the leader's own status, the way a per-unit
+        # AI error blocks its unit; the controller error and stand-down above
+        # keep precedence.
+        self._reconcile_aggregate_status()
 
     def _monitored_applications(self) -> list[str]:
         """Applications resolved as monitored, derived from persisted state.
@@ -708,6 +715,11 @@ class JaimeCharm(CoreMixin, CharmBase):
             incident = Incident.from_dict(entry["incident"]).append_turn(Turn.from_suggestion(suggestion))
             incident = incident.prune_turns()
             entry["incident"] = incident.to_dict()
+            # Record the report inputs this answer was based on (the report file
+            # name is stable, so this is what tells a refreshed report from it),
+            # and clear any prior failure now that a call has succeeded.
+            entry["suggestion_hash"] = entry.get("members_hash", "")
+            entry.pop("ai_error", None)
             turn = incident.turns[-1]
             usage = turn.usage.to_dict() if turn.usage is not None else None
             self._audit(
@@ -941,6 +953,7 @@ class JaimeCharm(CoreMixin, CharmBase):
                     "status": "open" if entry.get("closed_at") is None else "closed",
                     "cluster": True,
                     "call_state": entry.get("call_state", ""),
+                    "ai_error": entry.get("ai_error", ""),
                 }
             )
         return records
@@ -990,6 +1003,27 @@ class JaimeCharm(CoreMixin, CharmBase):
                 self._save_aggregate_entries(entries)
         self._publish_cluster_state()
 
+    def _aggregate_ai_error(self) -> str:
+        """The stored failure reason of an open aggregate entry, or ''.
+
+        The automatic cluster call uses the non-blocking error mode, so its
+        failure is not reflected in a unit status by itself; the leader
+        reconciles it into its own status on each monitoring pass (see
+        :meth:`_monitor`). It is cleared when a later call or an explicit
+        ``ask``/``get-suggestion`` succeeds.
+        """
+        for entry in self._aggregate_open():
+            reason = entry.get("ai_error", "")
+            if reason:
+                return reason
+        return ""
+
+    def _reconcile_aggregate_status(self) -> None:
+        """Block the leader's own status while an open aggregate call has failed."""
+        reason = self._aggregate_ai_error()
+        if reason:
+            self.unit.status = BlockedStatus(reason)
+
     def _aggregate_status_records(self) -> list:
         records = []
         for entry in self._aggregate_open():
@@ -1007,6 +1041,7 @@ class JaimeCharm(CoreMixin, CharmBase):
                     "incident-opened-at": entry.get("opened_at", ""),
                     "last-reported": entry.get("updated_at", ""),
                     "call-state": entry.get("call_state", ""),
+                    "ai-error": entry.get("ai_error", ""),
                 }
             )
         return records

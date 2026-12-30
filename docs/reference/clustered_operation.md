@@ -37,7 +37,19 @@ peer relation and keeps per-unit behaviour.
   visible (in `show-status`/`list-incidents`) until an operator clears it with
   `reset`. The report is rebuilt whenever a member's evidence or staleness
   changes, without a second call, and only once the rebuild has actually been
-  saved, so a failed rewrite is retried rather than accepted as caught up.
+  saved, so a failed rewrite is retried rather than accepted as caught up. A
+  rebuilt report also makes a previously served suggestion stale: the next
+  `get-suggestion` regenerates instead of returning the old answer.
+- Because Juju only commits a `cluster` databag write when the writing hook
+  finishes, a crash *between* the provider call and the end of that hook can lose
+  the claim and let a re-elected leader make one duplicate call. This is a narrow
+  window; exactly-once across such a crash is not achievable with relation
+  databags alone, so it is documented rather than hidden. `reset` clears the
+  duplicate or stuck episode.
+- If the automatic call fails (an AI provider error), the reason is surfaced: the
+  leader's own unit status becomes blocked and the reason appears in
+  `show-status`/`list-incidents`, and is cleared once a later call — automatic or
+  an explicit `ask`/`get-suggestion` — succeeds.
 - A single-unit application is unchanged: its one unit makes its own automatic
   call as before.
 

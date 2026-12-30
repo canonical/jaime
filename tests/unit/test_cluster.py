@@ -102,6 +102,39 @@ class TestBuildEvidence:
         assert tier2["network_ports"]
         assert tier2["env_variables"] == ["OS_TOKEN (set)"]
 
+    def test_log_file_excerpt_published(self):
+        # A fault recorded only inside a plan log file must reach the leader, not
+        # be reduced to the file's path and availability.
+        context = _context()
+        context["plan_results"]["log_files"]["items"] = [
+            {
+                "path": "/var/log/nova.log",
+                "priority": "high",
+                "status": "available",
+                "lines": ["2026-12-17 10:00:00 ERROR boom", "2026-12-17 10:00:01 WARNING disk"],
+            }
+        ]
+        log_files = build_evidence("jaime/0", "nova", context)["tier2"]["log_files"]
+        assert log_files[0] == "/var/log/nova.log (high) -> available"
+        assert any("ERROR boom" in line for line in log_files)
+        assert any("WARNING disk" in line for line in log_files)
+
+    def test_log_file_excerpt_redacted_and_capped(self):
+        context = _context()
+        context["plan_results"]["log_files"]["items"] = [
+            {
+                "path": "/var/log/nova.log",
+                "priority": "high",
+                "status": "available",
+                "lines": [f"2026-12-17 10:00:00 ERROR Bearer abcdefghijklmnop {i}" for i in range(20)],
+            }
+        ]
+        evidence = bound_evidence(build_evidence("jaime/0", "nova", context))
+        blob = serialize(evidence)
+        assert "abcdefghijklmnop" not in blob
+        assert "[REDACTED]" in blob
+        assert "tier2.log_files.lines->10" in evidence["omissions"]
+
     def test_secrets_redacted(self):
         context = _context(unit_logs=["2026-12-17 10:00:00 ERROR auth Bearer abcdefghijklmnop"])
         blob = serialize(bound_evidence(build_evidence("jaime/0", "nova", context)))
@@ -172,6 +205,30 @@ class TestBoundEvidence:
         assert len(serialize(evidence)) <= 2048
         assert evidence["truncated"] is True
         assert evidence["omissions"]
+
+    def test_per_section_cap_marks_without_budget_degradation(self):
+        # 100 distinct journal lines cap to 20 and the payload still fits the
+        # budget, so only the per-section marker discloses the discarded lines.
+        context = _context(journal=[f"2026-12-17 10:00:00 WARNING distinct-{i}" for i in range(100)])
+        evidence = bound_evidence(build_evidence("jaime/0", "nova", context))
+        assert len(serialize(evidence)) <= PAYLOAD_BUDGET_BYTES
+        assert evidence["truncated"] is True
+        assert "tier1.journal->20" in evidence["omissions"]
+
+    def test_section_item_cap_marks(self):
+        context = _context()
+        context["plan_results"]["env_variables"] = {
+            "type": "plan",
+            "items": [{"name": f"VAR_{i}", "status": "set"} for i in range(30)],
+        }
+        evidence = build_evidence("jaime/0", "nova", context)
+        assert "tier2.env_variables->25" in evidence["omissions"]
+        assert bound_evidence(evidence)["truncated"] is True
+
+    def test_uncapped_sections_have_no_omissions(self):
+        evidence = bound_evidence(build_evidence("jaime/0", "nova", _context()))
+        assert evidence["omissions"] == []
+        assert evidence["truncated"] is False
 
     def test_degradation_is_deterministic(self):
         context = self._huge_context()

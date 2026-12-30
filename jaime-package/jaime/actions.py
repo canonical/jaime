@@ -285,7 +285,7 @@ class ActionsMixin:
     def _serve_aggregate_suggestion(self, event, entry, additional_context, force, context_hash):
         """Serve ``get-suggestion`` from an aggregate entry (leader only)."""
         incident = Incident.from_dict(entry.get("incident") or {})
-        cached = None if force else self._aggregate_cached_suggestion(incident, additional_context, context_hash)
+        cached = None if force else self._aggregate_cached_suggestion(entry, incident, additional_context, context_hash)
         if cached is not None:
             event.set_results(
                 {
@@ -320,6 +320,12 @@ class ActionsMixin:
 
         incident = incident.append_turn(Turn.from_suggestion(suggestion)).prune_turns()
         entry["incident"] = incident.to_dict()
+        # Remember the report inputs this answer was based on. The report file
+        # name is stable, so a later cache lookup compares this fingerprint
+        # against the entry's current one to tell a refreshed report from this.
+        # A successful explicit answer also clears any stored failure.
+        entry["suggestion_hash"] = entry.get("members_hash", "")
+        entry.pop("ai_error", None)
         self._aggregate_save(entry)
         turn = incident.turns[-1]
         self._audit_aggregate_turn(entry, turn)
@@ -334,15 +340,23 @@ class ActionsMixin:
         results.update(self._usage_results(suggestion.usage))
         event.set_results(results)
 
-    def _aggregate_cached_suggestion(self, incident, additional_context: str, context_hash: str):
+    def _aggregate_cached_suggestion(self, entry: dict, incident, additional_context: str, context_hash: str):
         """The aggregate one-shot turn if it still answers this request.
 
         The same compatibility rules as ``_cached_suggestion``: a stored model
         that no longer matches, or a different ``additional-context``, makes the
         stored answer stale, so the leader regenerates instead of returning it.
+        It is also stale once the entry's report inputs changed: the cluster
+        report is rewritten whenever ``members_hash`` changes, and the stored
+        ``suggestion_hash`` records the ``members_hash`` the answer was based on,
+        so a mismatch (a lone fault that became a cluster, or refreshed evidence)
+        regenerates rather than serving the old one-shot answer.
         """
         turn = next((t for t in reversed(incident.turns) if not t.question), None)
         if turn is None:
+            return None
+        if entry.get("suggestion_hash") != entry.get("members_hash"):
+            logger.info("aggregate report changed since the stored suggestion - regenerating")
             return None
         current_provider = self.model.config.get("provider", "none")
         current_model = self.model.config.get("model", "") or self._default_model(current_provider)
@@ -565,6 +579,8 @@ class ActionsMixin:
 
         incident = incident.append_turn(Turn.from_suggestion(suggestion, question=question)).prune_turns()
         entry["incident"] = incident.to_dict()
+        # A successful explicit answer clears any stored automatic-call failure.
+        entry.pop("ai_error", None)
         self._aggregate_save(entry)
         turn = incident.turns[-1]
         self._audit_aggregate_turn(entry, turn, question=question)
@@ -614,6 +630,16 @@ class ActionsMixin:
                 event.set_results({"result": json.dumps(records)})
                 return
 
+        # Without an id, more than one open aggregate is ambiguous, exactly as for
+        # ``ask`` and ``get-suggestion``: fail clearly and require ``incident-id``
+        # rather than returning every open aggregate's conversation.
+        aggregate = None
+        if not incident_id:
+            aggregate, ambiguous = self._open_aggregate_target()
+            if ambiguous:
+                event.fail(self._ambiguous_aggregate_message())
+                return
+
         records = []
         for unit_name, _entry, inc in self._status_tracker.incidents(incident_id, include_closed=True):
             redirect = self._per_unit_redirect(
@@ -635,24 +661,24 @@ class ActionsMixin:
                     }
                 )
 
-        # The leader also lists its open aggregate entries (leader-only view), but
-        # only when the caller did not ask for a specific incident: with an id the
-        # caller wants that incident alone, not the aggregate conversations too.
-        if not incident_id:
-            for entry in self._aggregate_open():
-                incident = Incident.from_dict(entry.get("incident") or {})
-                for turn in incident.turns:
-                    records.append(
-                        {
-                            "incident_id": incident.id,
-                            "unit": "cluster",
-                            "turn_id": turn.id,
-                            "question": turn.question,
-                            "generated_at": turn.generated_at,
-                            "report_file": turn.report_file,
-                            "description": turn.description,
-                        }
-                    )
+        # The leader also lists its single open aggregate entry (leader-only view),
+        # but only when the caller did not ask for a specific incident: with an id
+        # the caller wants that incident alone, not the aggregate conversation too.
+        # Several open aggregates already failed above as ambiguous.
+        if aggregate is not None:
+            incident = Incident.from_dict(aggregate.get("incident") or {})
+            for turn in incident.turns:
+                records.append(
+                    {
+                        "incident_id": incident.id,
+                        "unit": "cluster",
+                        "turn_id": turn.id,
+                        "question": turn.question,
+                        "generated_at": turn.generated_at,
+                        "report_file": turn.report_file,
+                        "description": turn.description,
+                    }
+                )
         event.set_results({"result": json.dumps(records)})
 
     def _on_action_generate_report(self, event):

@@ -218,11 +218,19 @@ timeline; across peers the leader collapses identical status messages
 
 Capping: a per-section cap plus a total payload budget, with deterministic
 degradation — drop Tier 3, then Tier 2 (naming each), then cap Tier 1. It never
-fails; every cut is marked. Redaction runs on each section's complete text
+fails; every cut is marked. A per-section cap is itself a cut: when a helper
+drops items to fit its own cap (say 100 error lines to the 40-line cap) it
+records an omission marker and sets `truncated`, even though the payload still
+fits the total budget. Otherwise a section silently loses lines with
+`truncated=false` and no marker, which is not what "every cut is marked" means.
+Redaction runs on each section's complete text
 **before** it is filtered or capped, not only on the final bounded payload: a cap
 or line truncation applied first can sever a multiline secret's BEGIN/END marker,
 leaving the remainder unrecognisable. The bounded payload is redacted again
-before serialization, so no secret reaches the databag.
+before serialization, so no secret reaches the databag. Because Tier 2 exists to
+carry the evidence, a plan log file publishes a bounded, redacted excerpt of its
+contents alongside its path and availability — path and status alone would drop a
+fault that only the file records.
 
 Lifecycle: state is published every cycle; the evidence digest is published
 only while the unit has an open incident, and only when it changed (hash-gated),
@@ -332,6 +340,8 @@ name. The entry holds:
 | `usage` | the token/cost record of the one call, or absent |
 | `call_state` | `pending` / `in_progress` / `done`: the automatic call's claim state |
 | `call_claimed_at` | when an `in_progress` claim was written, kept for visibility; not used to time out a retry |
+| `ai_error` | the reason the last automatic call failed, or absent; surfaced in the leader's status and cleared on success |
+| `suggestion_hash` | the `members_hash` the current one-shot suggestion was based on; a mismatch makes it stale |
 | `members_hash` | hash of the report's inputs (members, evidence hashes, staleness) |
 
 The per-unit payloads of Decision 6 stay in each **unit** databag; this entry is
@@ -346,7 +356,7 @@ leader re-election (requirement: a cluster incident survives a leader change), a
 every peer can read it — the trust boundary is the Jaime application's own units.
 
 The single automatic call is **claimed before the provider is invoked**: the
-leader sets `call_state=in_progress` with `call_claimed_at` and persists it to the
+leader sets `call_state=in_progress` with `call_claimed_at` and writes it to the
 databag, then calls, then records `done`. The claim is **not auto-retried**: an
 `in_progress` claim stays `in_progress` across leadership changes and crashes,
 whatever `call_claimed_at` says, because the provider call may have already
@@ -358,11 +368,40 @@ surfaced (`call_state` is part of the `show-status` and `list-incidents` rows)
 and cleared only by an explicit `reset`, which closes the entry; the next cycle
 then opens a fresh episode with its own call if the application is still
 unhealthy. Report creation failing is distinct from a claimed call: while the
-report is missing the claim stays `pending` and the call is made once the
-report is written. The report is rewritten whenever `members_hash` changes —
-members, evidence or staleness — without a second call, and `members_hash`
-itself only advances once the rewrite it describes has actually been saved, so
-a failed rewrite is retried rather than silently accepted as caught up.
+report is missing the claim stays `pending` and the call is made once the report
+is written.
+
+Durability limit (accepted). Juju stages relation-databag writes and commits
+them only when the hook returns successfully, so the `in_progress` claim is not
+durable *while* the hook that writes it is still running. The claim, the
+provider call and the `done` save all happen in one monitoring hook, so a crash
+or restart between the call and the hook's completion discards the staged claim:
+the databag still reads `pending` and a re-elected leader can make one duplicate
+call for the episode. This is a narrow window, and exactly-once across such a
+crash is not achievable with staged databag writes alone — the databag cannot
+record "about to call" durably before the call and "called" durably after it in
+a way that tells a crash mid-call apart from a call not yet started. The design
+therefore documents the limit rather than pretending the claim is durable;
+`reset` clears a resulting duplicate or stuck episode.
+
+Provider failures are surfaced. An automatic call that fails stores the reason
+in the entry (`ai_error`) and does not block, because the aggregate call runs
+with the non-blocking error mode. The leader reconciles that reason into its own
+unit status on every monitoring cycle (a `BlockedStatus`, unless a controller
+error or a same-machine stand-down already applies), exposes it in the
+`show-status` and `list-incidents` rows, and clears it once a later call or an
+explicit `ask`/`get-suggestion` succeeds.
+
+Report staleness gates the cached answer. The report is rewritten whenever
+`members_hash` changes — members, evidence or staleness — without a second
+call, and `members_hash` itself only advances once the rewrite it describes has
+actually been saved, so a failed rewrite is retried rather than silently
+accepted as caught up. Because the cluster report file name is stable
+(`<incident-id>.md`), the leader records, in `suggestion_hash`, the
+`members_hash` a one-shot suggestion was based on, and treats a cached
+suggestion as stale — regenerating it on the next explicit action — whenever it
+differs from the entry's current `members_hash`. The automatic call state is
+left untouched, so only an explicit action regenerates.
 
 Rejected:
 
@@ -388,7 +427,10 @@ reject a write action (Decision 11). It does not expose aggregate content.
 `list-suggestions` already do) to name one aggregate when more than one is open.
 Without an id, more than one open aggregate is reported as **ambiguous** rather
 than silently falling through to per-unit handling, which could make an extra
-call; `ask` and `list-suggestions` treat the same no-id case the same way.
+call. `ask` and `get-suggestion` serve their single open aggregate; the
+`list-suggestions` no-id case likewise rejects more than one open aggregate,
+but otherwise lists the per-unit conversations plus a single open aggregate's
+turns, as before.
 
 `reset` on the leader also closes every open aggregate entry (reason `manual
 reset`) and republishes its own unit state, so a reset does not leave the shared
@@ -505,12 +547,17 @@ entry references it. If the Juju leader were `jaime/0`, ownership would follow
   per application rather than once per peer; its suggestion is redacted and
   bounded before it is written, and the follower rejection message of Decision 11
   carries no report content or secret.
-- The call claim removes the duplicate-call risk of a crash or a leadership
-  loss during the provider call: the claim is not auto-retried, so an
+- The call claim removes the duplicate-call risk of a normal crash or a
+  leadership loss during the provider call: the claim is not auto-retried, so an
   interrupted attempt stalls that episode (visible as a stuck `in_progress`
   claim) rather than risking a second call for one that may have already
   succeeded. The operator clears it with `reset`, which closes the entry and
   lets a still-unhealthy application open a fresh episode next cycle.
+- The claim's durability limit is accepted, not hidden: Juju commits a
+  relation-databag write only when the writing hook returns, so a crash between
+  the provider call and the hook's completion can lose the staged claim and
+  allow one duplicate automatic call after a re-election (Decision 9). The
+  operator's recovery is `reset`.
 
 ## Edge cases
 

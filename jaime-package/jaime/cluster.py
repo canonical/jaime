@@ -57,6 +57,7 @@ _CAP_T1_JOURNAL = 20
 _CAP_T1_SYSTEMD = 20
 _CAP_T1_SNAP_LOGS = 10
 _CAP_T2 = 25
+_CAP_T2_LOGFILE_LINES = 10
 _CAP_T3_PREVIEW = 5
 
 # Last-resort per-line cap applied when Tier 1's line counts still exceed the
@@ -192,8 +193,26 @@ def is_stale(last_published, failure_timeout_minutes: int, now=None, factor: int
 # ---------------------------------------------------------------------------
 
 
-def _cap(items, limit: int) -> list:
-    return list(items or [])[:limit]
+def _cap(items, limit: int, marker: str = "", omissions: list | None = None) -> list:
+    """Take the first ``limit`` items, recording an omission when any are dropped.
+
+    ``marker`` and ``omissions`` are optional so a caller whose loss is already
+    disclosed (a Tier 3 digest carries its own line ``count``) can cap without an
+    extra marker. A section cap that would silently discard lines must pass them,
+    so the dropped lines are visible even when the payload still fits the budget.
+    """
+    items = list(items or [])
+    if len(items) > limit and marker and omissions is not None:
+        omissions.append(f"{marker}->{limit}")
+    return items[:limit]
+
+
+def _cap_tail(items, limit: int, marker: str, omissions: list) -> list:
+    """Keep the last ``limit`` items (the most recent lines), recording the loss."""
+    items = list(items or [])
+    if len(items) > limit:
+        omissions.append(f"{marker}->{limit}")
+    return items[-limit:]
 
 
 def _redact_lines(lines) -> list:
@@ -213,23 +232,25 @@ def _plan_section(context: dict, key: str):
     return (context.get("plan_results") or {}).get(key)
 
 
-def _errors(context: dict) -> list:
+def _errors(context: dict, omissions: list) -> list:
     lines = _redact_lines(context.get("unit_logs") or [])
     matches = [line for line in lines if "ERROR" in line.upper() or "WARNING" in line.upper()]
     # De-duplicate structural repeats, then collapse a burst of identical
     # messages to a single ``×N`` timeline entry.
-    return compact_log_lines(deduplicate_lines(matches))[-_CAP_T1_ERRORS:]
+    return _cap_tail(compact_log_lines(deduplicate_lines(matches)), _CAP_T1_ERRORS, "tier1.errors", omissions)
 
 
-def _journal(context: dict) -> list:
-    return compact_log_lines(_redact_lines(context.get("journal") or []))[-_CAP_T1_JOURNAL:]
+def _journal(context: dict, omissions: list) -> list:
+    return _cap_tail(
+        compact_log_lines(_redact_lines(context.get("journal") or [])), _CAP_T1_JOURNAL, "tier1.journal", omissions
+    )
 
 
-def _failed_systemd(context: dict) -> list:
+def _failed_systemd(context: dict, omissions: list) -> list:
     detail = context.get("systemd_failed_detail") or []
     if detail:
         out = []
-        for item in detail[:_CAP_T1_SYSTEMD]:
+        for item in _cap(detail, _CAP_T1_SYSTEMD, "tier1.failed_systemd", omissions):
             extra = []
             if item.get("substate"):
                 extra.append(str(item["substate"]))
@@ -240,19 +261,21 @@ def _failed_systemd(context: dict) -> list:
             suffix = f" ({', '.join(extra)})" if extra else ""
             out.append(f"{item.get('unit', '')} -> {item.get('status', '')}{suffix}")
         return out
-    return _cap(context.get("systemd_failed") or [], _CAP_T1_SYSTEMD)
+    return _cap(context.get("systemd_failed") or [], _CAP_T1_SYSTEMD, "tier1.failed_systemd", omissions)
 
 
-def _failed_snap(context: dict) -> tuple[list, dict]:
+def _failed_snap(context: dict, omissions: list) -> tuple[list, dict]:
     snap = context.get("snap") or {}
-    services = _cap(snap.get("failed_services") or [], _CAP_T1_SYSTEMD)
+    services = _cap(snap.get("failed_services") or [], _CAP_T1_SYSTEMD, "tier1.failed_snap_services", omissions)
     logs = {}
-    for service, lines in sorted((snap.get("logs") or {}).items())[:_CAP_T1_SNAP_LOGS]:
-        logs[service] = _cap(_redact_lines(lines), _CAP_T1_SNAP_LOGS)
+    for service, lines in _cap(
+        sorted((snap.get("logs") or {}).items()), _CAP_T1_SNAP_LOGS, "tier1.failed_snap_logs", omissions
+    ):
+        logs[service] = _cap(_redact_lines(lines), _CAP_T1_SNAP_LOGS, "tier1.failed_snap_logs.lines", omissions)
     return services, logs
 
 
-def _processes(context: dict) -> list:
+def _processes(context: dict, omissions: list) -> list:
     section = _plan_section(context, "processes")
     if not section:
         return []
@@ -260,68 +283,90 @@ def _processes(context: dict) -> list:
         return [
             f"{item.get('name', '')}: {item.get('running_count', 0)} running "
             f"(expected {item.get('expected_min_count', 1)}-{item.get('expected_max_count', 1)})"
-            for item in _cap(section.get("items"), _CAP_T2)
+            for item in _cap(section.get("items"), _CAP_T2, "tier2.processes", omissions)
         ]
-    return _cap(section.get("lines"), _CAP_T2)
+    return _cap(section.get("lines"), _CAP_T2, "tier2.processes", omissions)
 
 
-def _network_ports(context: dict) -> list:
+def _network_ports(context: dict, omissions: list) -> list:
     section = _plan_section(context, "network_ports")
     if not section:
         return []
     if section.get("type") == "plan":
         return [
             f"{item.get('port', '')}/{item.get('protocol', 'tcp')} -> {item.get('status', '')}"
-            for item in _cap(section.get("items"), _CAP_T2)
+            for item in _cap(section.get("items"), _CAP_T2, "tier2.network_ports", omissions)
         ]
-    return digest_network_ports(_cap(section.get("lines"), _CAP_T2))
+    return digest_network_ports(_cap(section.get("lines"), _CAP_T2, "tier2.network_ports", omissions))
 
 
-def _log_files(context: dict) -> list:
+def _log_files(context: dict, omissions: list) -> list:
     section = _plan_section(context, "log_files")
     if not section:
         return []
-    return [
-        f"{item.get('path', '')} ({item.get('priority', '')}) -> {item.get('status', '')}"
-        for item in _cap(section.get("items"), _CAP_T2)
-    ]
+    out = []
+    for item in _cap(section.get("items"), _CAP_T2, "tier2.log_files", omissions):
+        out.append(f"{item.get('path', '')} ({item.get('priority', '')}) -> {item.get('status', '')}")
+        # Publish a bounded, redacted excerpt of the file, not just its path and
+        # availability: a fault recorded only inside the file would otherwise be
+        # invisible to the leader even when the evidence budget has room.
+        excerpt = _cap(
+            _redact_lines(item.get("lines") or []), _CAP_T2_LOGFILE_LINES, "tier2.log_files.lines", omissions
+        )
+        out.extend(f"  {line}" for line in excerpt)
+    return out
 
 
-def _env_variables(context: dict) -> list:
+def _env_variables(context: dict, omissions: list) -> list:
     section = _plan_section(context, "env_variables")
     if not section:
         return []
     # Names and set/unset only; the collector never stores values.
-    return [f"{item.get('name', '')} ({item.get('status', '')})" for item in _cap(section.get("items"), _CAP_T2)]
+    return [
+        f"{item.get('name', '')} ({item.get('status', '')})"
+        for item in _cap(section.get("items"), _CAP_T2, "tier2.env_variables", omissions)
+    ]
 
 
-def _snap_packages(context: dict) -> list:
-    return _cap(context.get("snap_list"), _CAP_T2)
+def _snap_packages(context: dict, omissions: list) -> list:
+    return _cap(context.get("snap_list"), _CAP_T2, "tier2.snap_packages", omissions)
 
 
-def _snap_services(context: dict) -> list:
+def _snap_services(context: dict, omissions: list) -> list:
     snap = context.get("snap") or {}
-    return _cap(snap.get("services"), _CAP_T2)
+    return _cap(snap.get("services"), _CAP_T2, "tier2.snap_services", omissions)
 
 
-def _health_commands(context: dict) -> list:
+def _health_commands(context: dict, omissions: list) -> list:
     section = _plan_section(context, "health_commands")
     if not section:
         return []
     out = []
-    for item in _cap(section.get("items"), _CAP_T2):
+    for item in _cap(section.get("items"), _CAP_T2, "tier2.health_commands", omissions):
         out.append(
             {
                 "command": item.get("command", ""),
                 "returncode": item.get("returncode", 0),
-                "stdout": _cap(_redact_lines((item.get("stdout") or "").splitlines()), _CAP_T3_PREVIEW),
-                "stderr": _cap(_redact_lines((item.get("stderr") or "").splitlines()), _CAP_T3_PREVIEW),
+                "stdout": _cap(
+                    _redact_lines((item.get("stdout") or "").splitlines()),
+                    _CAP_T3_PREVIEW,
+                    "tier2.health_commands.stdout",
+                    omissions,
+                ),
+                "stderr": _cap(
+                    _redact_lines((item.get("stderr") or "").splitlines()),
+                    _CAP_T3_PREVIEW,
+                    "tier2.health_commands.stderr",
+                    omissions,
+                ),
             }
         )
     return out
 
 
 def _digest(lines) -> dict:
+    # Tier 3 is a digest: its ``count`` already discloses what the preview hides,
+    # so capping the preview needs no separate omission marker.
     lines = _redact_lines(lines)
     return {"count": len(lines), "preview": _cap(lines, _CAP_T3_PREVIEW)}
 
@@ -336,28 +381,35 @@ def _firewall(context: dict) -> dict:
 
 
 def build_evidence(unit_name: str, app: str, context: dict) -> dict:
-    """Project a collected context into the tiered, unit-specific evidence."""
+    """Project a collected context into the tiered, unit-specific evidence.
+
+    A per-section cap is a cut like any other: each one that discards lines is
+    recorded in ``omissions`` (and so sets ``truncated``) as it happens, not only
+    when the total budget forces a cut, so a section cannot silently lose lines
+    while the payload still fits.
+    """
     context = context or {}
-    failed_services, failed_logs = _failed_snap(context)
-    return {
+    omissions: list = []
+    failed_services, failed_logs = _failed_snap(context, omissions)
+    evidence = {
         "version": PAYLOAD_VERSION,
         "unit": unit_name,
         "app": app,
         "tier1": {
-            "errors": _errors(context),
-            "journal": _journal(context),
-            "failed_systemd": _failed_systemd(context),
+            "errors": _errors(context, omissions),
+            "journal": _journal(context, omissions),
+            "failed_systemd": _failed_systemd(context, omissions),
             "failed_snap_services": failed_services,
             "failed_snap_logs": failed_logs,
         },
         "tier2": {
-            "processes": _processes(context),
-            "network_ports": _network_ports(context),
-            "log_files": _log_files(context),
-            "env_variables": _env_variables(context),
-            "snap_packages": _snap_packages(context),
-            "snap_services": _snap_services(context),
-            "health_commands": _health_commands(context),
+            "processes": _processes(context, omissions),
+            "network_ports": _network_ports(context, omissions),
+            "log_files": _log_files(context, omissions),
+            "env_variables": _env_variables(context, omissions),
+            "snap_packages": _snap_packages(context, omissions),
+            "snap_services": _snap_services(context, omissions),
+            "health_commands": _health_commands(context, omissions),
         },
         "tier3": {
             "disk": _digest(context.get("disk_usage")),
@@ -365,8 +417,11 @@ def build_evidence(unit_name: str, app: str, context: dict) -> dict:
             "ss_connections": _digest(context.get("ss_connections")),
             "firewall": _firewall(context),
         },
-        "omissions": [],
+        # Collapse repeated markers (one nested preview cap hit by several items)
+        # so the list reads as a summary, not one row per capped item.
+        "omissions": list(dict.fromkeys(omissions)),
     }
+    return evidence
 
 
 def _prune(evidence: dict) -> dict:
@@ -444,7 +499,10 @@ def bound_evidence(evidence: dict, budget: int = PAYLOAD_BUDGET_BYTES) -> dict:
 
         _enforce_line_budget(ev, omissions, budget)
 
-    ev["truncated"] = bool(omissions)
+    # Per-section markers (from ``build_evidence``) plus the budget markers above
+    # can repeat; collapse them so the payload stays a summary.
+    ev["omissions"] = list(dict.fromkeys(omissions))
+    ev["truncated"] = bool(ev["omissions"])
     ev["hash"] = payload_hash(ev)
     if _size(ev) > MAX_PAYLOAD_BYTES:  # pragma: no cover - a bug, not a real path
         logger.warning("cluster evidence still exceeds the hard ceiling: %d bytes", _size(ev))
