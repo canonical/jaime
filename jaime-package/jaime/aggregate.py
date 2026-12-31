@@ -19,7 +19,7 @@ import hashlib
 import json
 import logging
 
-from jaime.cluster import is_stale
+from jaime.cluster import is_stale, serialize
 from jaime.incident import Incident
 from jaime.redact import redact_text
 from jaime.report import render_app_level_sections
@@ -41,6 +41,20 @@ MODE_CLUSTER = "cluster"
 CALL_STATE_PENDING = "pending"
 CALL_STATE_IN_PROGRESS = "in_progress"
 CALL_STATE_DONE = "done"
+
+# Bound on one aggregate entry's serialized size. The entry carries the
+# aggregate incident's conversation (up to ``MAX_TURNS`` turns, each an LLM
+# description and its commands) and is written to the application databag
+# alongside every other application's entry, so an unbounded conversation of
+# long provider responses could exceed Juju's per-value limit, fail the relation
+# write and lose the leader's aggregate state. Each entry is trimmed to this
+# before it is written; only the shared copy is bounded (Decision 9).
+AGGREGATE_ENTRY_BUDGET_BYTES = 8 * 1024
+
+# Last-resort cap for one turn's text fields when even the kept turns exceed the
+# budget (a single very long provider response).
+_TURN_FIELD_CAP = 2000
+_TURN_COMMANDS_CAP = 100
 
 
 def mode_for(member_count: int) -> str:
@@ -73,6 +87,64 @@ def entry_new(app: str, leader: str, members: list[dict], opened_at: str = "") -
 def member_map(members: list[dict]) -> dict:
     """``{jaime_unit: per_unit_incident_id}`` for the aggregate entry."""
     return {member["jaime_unit"]: member["per_unit_incident_id"] for member in members}
+
+
+def _entry_size(entry: dict) -> int:
+    """Serialized (redacted) size of an entry, as it is written to the databag."""
+    return len(serialize(entry).encode("utf-8"))
+
+
+def _truncate_turn(turn: dict) -> None:
+    """Cap a turn's long text fields in place, as a last resort."""
+    for field in ("question", "description"):
+        value = turn.get(field) or ""
+        if len(value) > _TURN_FIELD_CAP:
+            turn[field] = value[:_TURN_FIELD_CAP] + " …[truncated]"
+    commands = turn.get("commands")
+    if isinstance(commands, list):
+        turn["commands"] = [
+            command[:_TURN_FIELD_CAP] + " …[truncated]"
+            if isinstance(command, str) and len(command) > _TURN_FIELD_CAP
+            else command
+            for command in commands[:_TURN_COMMANDS_CAP]
+        ]
+
+
+def bound_entry(entry: dict, budget: int = AGGREGATE_ENTRY_BUDGET_BYTES) -> dict:
+    """Return ``entry`` trimmed to ``budget`` serialized bytes for the databag.
+
+    The shared conversation is the only unbounded part. The newest turns are the
+    ones ``ask``, ``list-suggestions`` and the suggestion cache read, so the
+    oldest are dropped first; if a single turn is still too large its text fields
+    are capped, and if even that does not fit its text is dropped. This bounds the
+    shared copy only (Decision 9): the reports on disk are regenerated from the
+    evidence, not from the conversation.
+    """
+    if _entry_size(entry) <= budget:
+        return entry
+    incident = dict(entry.get("incident") or {})
+    turns = [dict(turn) for turn in (incident.get("turns") or [])]
+
+    def staged() -> dict:
+        return {**entry, "incident": {**incident, "turns": turns}}
+
+    while len(turns) > 1 and _entry_size(staged()) > budget:
+        turns.pop(0)
+    if _entry_size(staged()) > budget:
+        for turn in turns:
+            _truncate_turn(turn)
+    # A single turn can still be oversized after truncation; blank its text, then
+    # drop it, so the bound is guaranteed rather than best-effort.
+    while _entry_size(staged()) > budget and turns:
+        if len(turns) > 1:
+            turns.pop(0)
+            continue
+        turns[0].pop("commands", None)
+        turns[0]["question"] = ""
+        turns[0]["description"] = ""
+        if _entry_size(staged()) > budget:
+            turns.pop(0)
+    return staged()
 
 
 def members_fingerprint(members: list[dict]) -> str:

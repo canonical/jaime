@@ -546,6 +546,36 @@ class TestCallClaimAndRecovery:
         assert entries_of(h)["postgresql"]["closed_at"] is None
         assert run.call_count == 0
 
+    def test_absent_recorded_member_counts_as_open(self, tmp_path):
+        # A member absent from the published states (it left the relation) is not
+        # proof of recovery, so the entry must not close.
+        h, _rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        entry = {"app": "postgresql", "members": {"jaime/1": "b"}}
+        assert h.charm._entry_members_open(entry, {}) is True
+
+    def test_present_recovered_member_closes(self, tmp_path):
+        h, _rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        entry = {"app": "postgresql", "members": {"jaime/1": "b"}}
+        states = {"jaime/1": {"open_incidents": {}}}  # present, recovered
+        assert h.charm._entry_members_open(entry, states) is False
+
+    def test_departed_member_keeps_entry_open(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        entry = {
+            "app": "postgresql",
+            "mode": "cluster",
+            "leader": "jaime/0",
+            "members": {"jaime/1": "b"},
+            "incident": {"id": "agg", "opened_at": "x"},
+            "closed_at": None,
+            "call_state": "done",
+            "members_hash": "h",
+        }
+        h.update_relation_data(rel, "jaime", {"aggregate": json.dumps({"postgresql": entry})})
+        h.charm._publish_cluster_state()
+        h.charm._aggregate()
+        assert entries_of(h)["postgresql"]["closed_at"] is None
+
     def test_evidence_change_rebuilds_report_without_call(self, tmp_path):
         h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
         seed_incident(h, "postgresql/0", "a")
@@ -939,3 +969,34 @@ class TestAggregateAiError:
         with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
             h.run_action("get-suggestion", params={"incident-id": "agg1"})
         assert not entries_of(h)["postgresql"].get("ai_error")
+
+
+class TestPendingAutoSuggestConsumption:
+    """The aggregate call consumes the leader's deferred per-unit auto-suggest."""
+
+    def _leader_with_pending_incident(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"], leader=True)
+        seed_incident(h, "postgresql/0", "a")
+        h.charm._status_tracker._state["postgresql/0"]["incident"]["pending_auto_suggest"] = True
+        set_peer(h, rel, "jaime/1", peer_state("jaime/1"))
+        h.charm._publish_cluster_state()
+        return h, rel
+
+    def _pending(self, h):
+        return h.charm._status_tracker.current_incident("postgresql/0").get("pending_auto_suggest", False)
+
+    def test_successful_aggregate_call_consumes_intent(self, tmp_path):
+        h, _rel = self._leader_with_pending_incident(tmp_path)
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=_suggestion()):
+            h.charm._aggregate()
+        assert self._pending(h) is False
+
+    def test_failed_aggregate_call_still_consumes_intent(self, tmp_path):
+        h, _rel = self._leader_with_pending_incident(tmp_path)
+        # A provider failure leaves call_state done, so the deferred intent must
+        # still be consumed rather than resuming as a second per-unit call later.
+        h.charm._last_ai_error = "AI provider error: boom"
+        with mock.patch.object(JaimeCharm, "_run_mode_logic", return_value=None):
+            h.charm._aggregate()
+        assert self._pending(h) is False
+        assert entries_of(h)["postgresql"]["call_state"] == "done"

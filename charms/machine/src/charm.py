@@ -16,6 +16,7 @@ from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, ModelError
 from jaime.aggregate import (
     CALL_STATE_DONE,
     CALL_STATE_IN_PROGRESS,
+    bound_entry,
     build_members,
     call_is_due,
     entry_new,
@@ -162,10 +163,11 @@ class JaimeCharm(CoreMixin, CharmBase):
         # Same-machine dedup (Decision 5): when another Jaime unit on this host is
         # watching the same co-located units and has the lexically lower name,
         # this unit stands down for them and says so in its status.
-        lower_peer = self._same_machine_dedup(other_jaime)
+        lower_peer = self._same_machine_dedup(other_jaime, co_located_units)
         if lower_peer is not None:
-            observations = [obs for obs in observations if obs[0] not in co_located_units]
-            self._retire_stood_down(co_located_units)
+            covered = self._peer_covered_units(lower_peer, co_located_units)
+            observations = [obs for obs in observations if obs[0] not in covered]
+            self._retire_stood_down(covered)
 
         self._process_units(observations)
         self._publish_cluster_state()
@@ -294,22 +296,65 @@ class JaimeCharm(CoreMixin, CharmBase):
             if name != self.unit.name and app_of(name) == self.app.name and info.get("machine") == machine
         )
 
-    def _same_machine_dedup(self, other_jaime: list[str]) -> str | None:
-        """Return the peer this unit stands down for, or None when this unit acts.
+    def _peer_monitored_apps(self, relation, peer_name: str) -> set:
+        """The applications a peer has published as monitored, or ``set()``.
 
-        Only peers on the ``cluster`` relation that are co-located on this
-        machine count. With no relation, or no lower-named co-located peer, this
-        unit keeps acting for the co-located units (Decision 5).
+        Read from the peer's own databag ``state`` (Decision 6). Empty when the
+        peer has not published yet, so an unknown peer is not assumed to watch
+        anything: standing down is destructive (it closes incidents), so it takes
+        a confirmed overlap, not a guess.
+        """
+        peer = next((unit for unit in relation.units if unit.name == peer_name), None)
+        if peer is None:
+            return set()
+        state = deserialize(relation.data[peer].get("state", ""))
+        return set(state.get("monitored_apps") or [])
+
+    def _dedup_candidates(self, other_jaime: list[str], co_located_units: set[str]) -> list:
+        """Co-located peers that watch at least one of the same co-located units.
+
+        A peer counts only when it is on the ``cluster`` relation and its
+        published ``monitored_apps`` overlaps the applications of
+        ``co_located_units``; an unpublished peer does not count, because an
+        unconfirmed overlap must not close incidents.
         """
         relation = self._cluster_relation()
         if relation is None:
-            return None
+            return []
         peer_names = {unit.name for unit in relation.units}
-        co_located = [peer for peer in other_jaime if peer in peer_names]
-        actor = co_located_actor(self.unit.name, co_located)
+        local_apps = {app_of(unit) for unit in co_located_units}
+        return [
+            peer
+            for peer in other_jaime
+            if peer in peer_names and self._peer_monitored_apps(relation, peer) & local_apps
+        ]
+
+    def _same_machine_dedup(self, other_jaime: list[str], co_located_units: set[str]) -> str | None:
+        """Return the peer this unit stands down for, or None when this unit acts.
+
+        Only a peer that watches at least one of the same co-located units counts
+        (:meth:`_dedup_candidates`). A peer watching a different application does
+        not make this unit stand down for units it alone watches, and a peer that
+        has not published is not counted at all. With no relation, or no
+        overlapping lower-named peer, this unit keeps acting (Decision 5).
+        """
+        actor = co_located_actor(self.unit.name, self._dedup_candidates(other_jaime, co_located_units))
         if actor is None or actor == self.unit.name:
             return None
         return actor
+
+    def _peer_covered_units(self, peer_name: str, co_located_units: set[str]) -> set[str]:
+        """The co-located units the acting peer is known to watch.
+
+        Only these are stood down and retired: a peer that shares one application
+        does not cover the other co-located units this unit alone watches, so
+        closing those would leave them unmonitored.
+        """
+        relation = self._cluster_relation()
+        if relation is None:
+            return set()
+        apps = self._peer_monitored_apps(relation, peer_name)
+        return {unit for unit in co_located_units if app_of(unit) in apps}
 
     def _report_stand_down(self, acting_peer: str) -> None:
         """Say in the unit status that another peer is handling the co-located units."""
@@ -606,7 +651,11 @@ class JaimeCharm(CoreMixin, CharmBase):
         relation = self._cluster_relation()
         if relation is None or not self.unit.is_leader():
             return
-        relation.data[self.app]["aggregate"] = serialize(entries)
+        # Each entry's shared conversation is trimmed to a byte budget before the
+        # write, so a long conversation cannot exceed Juju's per-value limit and
+        # fail the relation write (Decision 9).
+        bounded = {app: bound_entry(entry) for app, entry in entries.items()}
+        relation.data[self.app]["aggregate"] = serialize(bounded)
 
     def _collect_app_level_context(self, app: str, members: list) -> dict:
         """Application-level evidence for the cluster report, for one application.
@@ -687,18 +736,43 @@ class JaimeCharm(CoreMixin, CharmBase):
         return True
 
     def _entry_members_open(self, entry: dict, states: dict) -> bool:
-        """Whether any recorded member still has an open incident for the entry's app.
+        """Whether any recorded member still counts as open for the entry's app.
 
-        Keeps an open aggregate alive while this holds, so a temporary drop in
-        the watcher set (a peer leaving the relation) does not close it as
-        recovered and then reopen it — a second call for one episode.
+        Keeps an open aggregate alive, so a temporary drop in the watcher set (a
+        peer leaving the relation) does not close it as recovered and then reopen
+        it — a second call for one episode. A recorded member **absent** from the
+        published state is treated as still open: leaving the peer relation is not
+        proof of recovery, and closing on it would let a returning peer open a
+        fresh episode and call again. A permanently removed member therefore keeps
+        the entry open until an explicit ``reset``.
         """
         app = entry.get("app", "")
         for jaime_unit, incident_id in (entry.get("members") or {}).items():
-            incident = ((states.get(jaime_unit) or {}).get("open_incidents") or {}).get(app)
+            state = states.get(jaime_unit)
+            if state is None:
+                return True
+            incident = (state.get("open_incidents") or {}).get(app)
             if incident and incident.get("incident_id") == incident_id:
                 return True
         return False
+
+    def _consume_pending_auto_suggest(self, app: str) -> None:
+        """Clear the deferred per-unit intent this application's aggregate call answers.
+
+        A unit that opened an incident before peer membership was known defers
+        its own automatic call (``pending_auto_suggest``, Decision 8). Once the
+        leader's aggregate entry makes the application's one call, that intent is
+        consumed: without clearing it, an application that later resolves to
+        single-unit would resume the per-unit call and duplicate the aggregate's.
+        Called at the claim, before the provider runs, so a failed call consumes
+        it too.
+        """
+        for unit_name, _entry, incident_dict in self._status_tracker.incidents():
+            if app_of(unit_name) != app:
+                continue
+            incident = Incident.from_dict(incident_dict)
+            if incident.pending_auto_suggest:
+                self._status_tracker.update_incident(unit_name, incident.with_pending_auto_suggest(False).to_dict())
 
     def _make_cluster_call(self, app: str, entry: dict, now_iso: str) -> None:
         """Perform the entry's one automatic provider call and mark it done.
@@ -838,6 +912,10 @@ class JaimeCharm(CoreMixin, CharmBase):
                 entry["call_claimed_at"] = now_iso
                 entries[app] = entry
                 self._save_aggregate_entries(entries)
+                # This application's one call answers any per-unit intent this
+                # unit deferred while membership was unknown; consume it before
+                # the provider runs so a failure does not leave it pending.
+                self._consume_pending_auto_suggest(app)
                 self._make_cluster_call(app, entry, now_iso)
                 entries[app] = entry
                 changed = True

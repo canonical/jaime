@@ -117,7 +117,22 @@ back from the audit log.
   possibly multi-unit, so the automatic call is deferred rather than risking a
   second call once the peer's membership is known. It resumes once membership
   becomes known (the peer publishes, or the application resolves to single-unit);
-  a peer that never publishes keeps it deferred.
+  a peer that never publishes keeps it deferred. The deferral is consumed when
+  the leader's aggregate entry makes that application's automatic call, so it
+  cannot later resume as a second per-unit call for an episode already answered.
+- A recorded member that leaves the peer relation is treated as **still open**,
+  not recovered: leaving the relation does not prove the fault cleared, and
+  closing on it would let the peer open a fresh episode and call again on return.
+  A permanently removed member therefore keeps the aggregate open until an
+  operator runs `reset`.
+- The published state and evidence carry **one incident per (Jaime unit,
+  application)**. If one machine hosts two units of the same application and a
+  Jaime unit watches both co-locatedly, only one is correlated. This shape
+  (a doubled-up application on one machine) is not supported; the peer payload
+  is not a per-unit correlation for a single application.
+- The shared aggregate conversation is bounded by size before it is written, so
+  after a very long conversation `ask` and `list-suggestions` show only the most
+  recent turns.
 
 ## Same-machine deduplication
 
@@ -127,6 +142,10 @@ name acts and the other stands down, saying so in its unit status. This needs
 `watch-applications` and the controller credentials that co-located monitoring
 already requires.
 
-A unit that stands down also closes any incident it had already opened for a
-co-located unit it no longer acts for, so it is not published as a duplicate
-member of the leader's cluster incident.
+The election only counts a peer that watches one of the **same** co-located
+units, judged from the peer's published `monitored_apps`; a peer handling a
+different application (or one that has not published) does not make this unit
+stand down. Likewise, a unit that stands down closes only the incidents whose
+application the acting peer is known to watch, so it neither leaves a unit
+unmonitored nor keeps publishing a duplicate member of the leader's cluster
+incident.

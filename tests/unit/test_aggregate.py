@@ -8,6 +8,7 @@ from jaime.aggregate import (
     CALL_STATE_PENDING,
     MODE_CLUSTER,
     MODE_SINGLE,
+    bound_entry,
     build_members,
     call_is_due,
     entry_new,
@@ -16,6 +17,7 @@ from jaime.aggregate import (
     mode_for,
     render_cluster_report,
 )
+from jaime.cluster import serialize
 
 _NOW = datetime.datetime(2026, 12, 18, 12, 0, 0, tzinfo=datetime.timezone.utc)
 
@@ -67,6 +69,46 @@ class TestEntry:
             {"jaime_unit": "jaime/1", "per_unit_incident_id": "b"},
         ]
         assert member_map(members) == {"jaime/0": "a", "jaime/1": "b"}
+
+
+class TestBoundEntry:
+    def _entry_with_turns(self, count, size):
+        turns = [{"id": i, "question": "", "description": "x" * size, "commands": ["do a thing"]} for i in range(count)]
+        return {
+            "app": "postgresql",
+            "mode": MODE_SINGLE,
+            "leader": "jaime/0",
+            "members": {"jaime/0": "a"},
+            "incident": {"id": "agg", "opened_at": "x", "turns": turns},
+            "members_hash": "h",
+        }
+
+    def test_small_entry_unchanged(self):
+        entry = entry_new("postgresql", "jaime/0", [{"jaime_unit": "jaime/0", "per_unit_incident_id": "a"}])
+        assert bound_entry(entry) is entry
+
+    def test_large_conversation_trimmed_to_budget(self):
+        entry = self._entry_with_turns(20, 1500)
+        bounded = bound_entry(entry, budget=4096)
+        assert len(serialize(bounded).encode("utf-8")) <= 4096
+        # The newest turn (what ask/list-suggestions read) is kept.
+        assert bounded["incident"]["turns"][-1] == entry["incident"]["turns"][-1]
+        assert len(bounded["incident"]["turns"]) < 20
+
+    def test_single_huge_turn_truncated(self):
+        entry = self._entry_with_turns(1, 50000)
+        bounded = bound_entry(entry, budget=4096)
+        assert len(serialize(bounded).encode("utf-8")) <= 4096
+
+    def test_many_long_commands_still_bounded(self):
+        entry = self._entry_with_turns(1, 10)
+        entry["incident"]["turns"][0]["commands"] = ["c" * 3000 for _ in range(1000)]
+        bounded = bound_entry(entry, budget=4096)
+        assert len(serialize(bounded).encode("utf-8")) <= 4096
+
+    def test_deterministic(self):
+        entry = self._entry_with_turns(20, 1500)
+        assert bound_entry(entry, budget=4096) == bound_entry(entry, budget=4096)
 
 
 class TestBuildMembers:

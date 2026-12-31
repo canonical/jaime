@@ -155,6 +155,16 @@ independently from data each already has in the peer relation (their own unit
 names, and the co-located-unit resolution each already performs for 4.3) — no
 election round-trip is needed.
 
+The election is scoped to peers that actually watch one of the same co-located
+units. A co-located Jaime peer counts only when its published `monitored_apps`
+(Decision 6) intersects the applications of the units this unit resolves
+co-locatedly; a peer that watches a disjoint set — or has not published yet —
+does not make this unit stand down. Otherwise a higher-named unit would stand
+down for a peer handling a different application and close incidents for a unit
+no one then watches. For the same reason a standing-down unit retires only the
+incidents whose application the acting peer is known to watch, not every
+co-located unit it had been following.
+
 A unit that stands down also **retires** any incident already open for a
 co-located unit it no longer acts for: filtering the observation stops new
 incidents, but one opened before the relation formed, or before a lower-named
@@ -198,6 +208,16 @@ has it from its own collection:
 The executive summary is mixed: its error lines are unit-specific (published),
 its "config changed from default" lines are application-level (the leader
 supplies them).
+
+Known limitation (accepted): the published `open_incidents` map and the
+`evidence:<app>` values are keyed by **application**, so a single Jaime unit
+carries one incident and one evidence blob per monitored application. When a
+machine hosts two units of the *same* application and a Jaime unit watches both
+co-locatedly, the second overwrites the first in the published payload, so the
+leader correlates only one of them. This needs the unusual shape of a doubled-up
+application on one machine; fixing it re-keys the peer payload by monitored unit
+(a schema change) and is deferred rather than solved here. The limitation is
+documented so the payload is not read as promising per-unit correlation.
 
 Tiering, adapted from `ARCHITECTURE.md`'s per-source treatment:
 
@@ -315,6 +335,16 @@ for the same episode, a second call. Once a peer has published, only its actual
 deferring this one. A peer that never publishes therefore keeps the per-unit call
 deferred (an accepted consequence, like the leader-scope gap above).
 
+The deferral is **consumed** when the aggregate call happens. A unit that opened
+its incident before membership was known records `pending_auto_suggest` (see
+Decision 9); when the leader's aggregate entry makes the application's one
+automatic call, the leader clears that flag on its own deferred incident(s) for
+that application at the point the call is claimed — before the provider runs, so
+a failure consumes it too, since `call_state` becomes `done` either way. Without
+this the flag would survive the aggregate call and, if the application later
+resolved to single-unit while the incident stayed open, resume as a second
+per-unit call for an episode the aggregate already answered.
+
 Rejected:
 
 - **Keep per-unit automatic calls and add a cluster call.** Produces N+1 calls
@@ -351,9 +381,15 @@ Lifecycle: the entry opens when at least one member is unhealthy, transitions
 from `single` to `cluster` when a second member goes unhealthy, and closes when
 no member still has an open incident for the application — a temporary drop in
 the watcher set (a peer leaving the relation) does not close it, so it is not
-reopened and re-called. Because it lives in the application databag it survives a
-leader re-election (requirement: a cluster incident survives a leader change), and
-every peer can read it — the trust boundary is the Jaime application's own units.
+reopened and re-called. A recorded member **absent** from the peers' published
+state is treated as still open, not as recovered: leaving the peer relation is
+not proof of recovery, and closing on it would let a returning peer open a fresh
+episode and call again for a fault that never went away. The consequence is that
+a permanently removed member keeps the entry open until an explicit `reset`,
+which is the documented recovery. Because it lives in the application databag it
+survives a leader re-election (requirement: a cluster incident survives a leader
+change), and every peer can read it — the trust boundary is the Jaime
+application's own units.
 
 The single automatic call is **claimed before the provider is invoked**: the
 leader sets `call_state=in_progress` with `call_claimed_at` and writes it to the
@@ -402,6 +438,19 @@ accepted as caught up. Because the cluster report file name is stable
 suggestion as stale — regenerating it on the next explicit action — whenever it
 differs from the entry's current `members_hash`. The automatic call state is
 left untouched, so only an explicit action regenerates.
+
+The shared entry is **bounded by bytes**. The entry holds the aggregate
+incident's conversation — up to `MAX_TURNS` turns, each an LLM description and
+its commands — serialized into one application-databag value, alongside every
+other monitored application's entry. Unlike `evidence:<app>` (Decision 6) it had
+no size bound, so a few long provider responses or follow-up questions could
+exceed Juju's per-value limit, fail the relation write and lose the leader's
+aggregate state. Each entry is now trimmed to a byte budget before it is written,
+dropping the oldest turns first and truncating an over-long turn as a last
+resort; the newest turns — the ones `ask`, `list-suggestions` and the cache read
+— are kept. This trades shared conversation depth for a write that cannot fail on
+size; the per-unit and cluster reports on disk are regenerated from the evidence
+and are unaffected.
 
 Rejected:
 

@@ -146,17 +146,35 @@ class TestStandDown:
 
     def test_no_stand_down_without_relation(self, tmp_path):
         h, _ = make_harness(tmp_path, with_cluster=False)
-        assert h.charm._same_machine_dedup(["jaime/1"]) is None
+        assert h.charm._same_machine_dedup(["jaime/1"], {"redis/0"}) is None
 
     def test_no_stand_down_when_lowest(self, tmp_path):
         # The Harness local unit is always jaime/0, the lowest possible name, so
         # it acts and never stands down for a higher peer.
         h, _ = make_harness(tmp_path, peers=["jaime/1"])
-        assert h.charm._same_machine_dedup(["jaime/1"]) is None
+        assert h.charm._same_machine_dedup(["jaime/1"], {"redis/0"}) is None
 
     def test_non_peer_colocated_unit_ignored(self, tmp_path):
         h, _ = make_harness(tmp_path, peers=["jaime/1"])
-        assert h.charm._same_machine_dedup(["other/9"]) is None
+        assert h.charm._same_machine_dedup(["other/9"], {"redis/0"}) is None
+
+    def test_candidate_requires_overlapping_watch(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"])
+        h.update_relation_data(rel, "jaime/1", {"state": json.dumps({"monitored_apps": ["redis"]})})
+        # Overlapping app: the peer is a candidate.
+        assert h.charm._dedup_candidates(["jaime/1"], {"redis/0"}) == ["jaime/1"]
+        # A unit of a different application: the peer is not.
+        assert h.charm._dedup_candidates(["jaime/1"], {"postgresql/0"}) == []
+
+    def test_candidate_ignores_unpublished_peer(self, tmp_path):
+        h, _rel = make_harness(tmp_path, peers=["jaime/1"])
+        # No published state: not a confirmed overlap, so not a candidate.
+        assert h.charm._dedup_candidates(["jaime/1"], {"redis/0"}) == []
+
+    def test_peer_covered_units_limited_to_its_apps(self, tmp_path):
+        h, rel = make_harness(tmp_path, peers=["jaime/1"])
+        h.update_relation_data(rel, "jaime/1", {"state": json.dumps({"monitored_apps": ["redis"]})})
+        assert h.charm._peer_covered_units("jaime/1", {"redis/0", "logrotated/0"}) == {"redis/0"}
 
     def test_retire_stood_down_closes_and_unpublishes(self, tmp_path):
         h, _ = make_harness(tmp_path)
