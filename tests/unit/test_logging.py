@@ -193,6 +193,17 @@ class TestListIncidents:
         _write(path, {"event": "other", "unit": "a/0", "timestamp": "t"})
         assert list_incidents(path) == []
 
+    def test_cluster_flag_propagated(self, tmp_path):
+        path = str(tmp_path / "events.jsonl")
+        _write(
+            path,
+            {"event": "incident-start", "unit": "jaime/0", "incident_id": "c1", "cluster": True, "timestamp": "t1"},
+            {"event": "incident-start", "unit": "postgresql/0", "incident_id": "p1", "timestamp": "t0"},
+        )
+        by_id = {r["incident_id"]: r for r in list_incidents(path)}
+        assert by_id["c1"]["cluster"] is True
+        assert by_id["p1"]["cluster"] is False
+
 
 class TestSizeRotation:
     def _start(self, path, incident_id, unit="pg/0"):

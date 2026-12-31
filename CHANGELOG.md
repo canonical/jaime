@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Features
+
+- Add clustered operation to the machine subordinate charm. Units of one monitored application coordinate over a `cluster` peer relation: each unit publishes a bounded, unit-specific state and evidence projection, and the Juju application leader keeps one application-keyed aggregate entry and makes the single automatic AI call for it — for a lone unhealthy unit as well as for a two-or-more-unit fault. A single-unit application is unchanged. `ask`, `get-suggestion` and `list-suggestions` on a follower for a leader-owned incident fail and name the leader, and the aggregate entry is visible only on the leader. Two co-located Jaime units watching the same unit no longer double-report: the lexicographically lower name acts and the other stands down. See `docs/reference/clustered_operation.md`
+
+### Documentation
+
 - Add a how-to for running Jaime end to end against a local model served by an inference snap, Ollama or vLLM
 
 ## [0.1.2] - 2026-11-03

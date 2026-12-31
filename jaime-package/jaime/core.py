@@ -156,6 +156,79 @@ class CoreMixin(ActionsMixin):
         """
         return []
 
+    def _auto_suggest_enabled(self, unit_name: str) -> bool:
+        """Whether this unit may make its own automatic provider call.
+
+        True by default (the k8s charm, and a single-unit application). The
+        machine charm returns False when the incident's application is watched
+        by more than one Jaime unit, because the leader's aggregate entry owns
+        that call instead (Decision 8).
+        """
+        return True
+
+    # ------------------------------------------------------------------
+    # Cluster hooks (defaults: no clustering, so k8s is unaffected)
+    # ------------------------------------------------------------------
+
+    def _leader_redirect(self, unit_name: str, incident: dict):
+        """The unit to redirect a leader-owned incident's action to.
+
+        ``None`` when this unit serves the incident; a unit name to redirect to;
+        ``""`` when the incident is leader-owned but the leader is not yet
+        published. The machine charm implements this from the peer relation.
+        """
+        return None
+
+    def _aggregate_open(self) -> list:
+        """Open aggregate entries this unit owns (leader only); ``[]`` by default."""
+        return []
+
+    def _aggregate_lookup(self, incident_id: str):
+        """The aggregate entry with this incident id, or None."""
+        return None
+
+    def _aggregate_id_for_member(self, per_unit_incident_id: str) -> str:
+        """The aggregate incident id a per-unit incident belongs to; '' by default."""
+        return ""
+
+    def _aggregate_report_content(self, entry: dict) -> str:
+        """The stored cluster report for an aggregate entry, or ''."""
+        return ""
+
+    def _aggregate_save(self, entry: dict) -> None:
+        """Persist an aggregate entry (leader only); a no-op by default."""
+        return None
+
+    def _aggregate_status_records(self) -> list:
+        """Extra ``show-status`` rows for open aggregate entries (leader only)."""
+        return []
+
+    def _aggregate_turns(self, incident_id: str):
+        """The stored turns of an aggregate incident, or None."""
+        return None
+
+    def _aggregate_all_usage(self) -> list:
+        """Usage entries for every aggregate call (leader only)."""
+        return []
+
+    def _aggregate_incident_records(self) -> list:
+        """Incident records for the shared aggregate entries (leader only)."""
+        return []
+
+    def _aggregate_live_incident_ids(self) -> set:
+        """Incident ids of the currently tracked aggregate entries; ``set()`` by default.
+
+        One entry is kept per monitored application, open or closed, until the
+        next episode overwrites it. ``list-incidents`` uses this to tell a
+        historical, overwritten episode (only on the audit log) from the one
+        :meth:`_aggregate_incident_records` already reports fresh.
+        """
+        return set()
+
+    def _reset_cluster_state(self) -> None:
+        """Retire this unit's shared cluster state on ``reset``; a no-op by default."""
+        return None
+
     def _ready_message(self) -> str:
         """Active-status text, naming the monitored applications when there are any."""
         apps = self._monitored_applications()
@@ -499,6 +572,41 @@ class CoreMixin(ActionsMixin):
         results = [self._process_unit(*observation) for observation in observations]
         if results:
             self.unit.status = max(results, key=self._status_rank)
+        self._resume_pending_auto_suggests()
+
+    def _resume_pending_auto_suggests(self) -> None:
+        """Attempt any automatic suggestion deferred while peer membership was unknown.
+
+        A multi-unit application's automatic call is owned by the leader's
+        aggregate entry (Decision 8). A unit that opened an incident before a peer
+        had published cannot yet know it should defer, so it records the intent;
+        once membership is known — the peer published, or the application resolved
+        to single-unit — this makes the call the per-unit path skipped. Without
+        this the deferral would be permanent (``_open_incident`` is never
+        revisited). Shared by both charms; a no-op on the k8s charm, whose
+        ``_auto_suggest_enabled`` is always true and which never sets the flag.
+        """
+        for unit_name, _entry, incident_dict in self._status_tracker.incidents():
+            incident = Incident.from_dict(incident_dict)
+            if not incident.pending_auto_suggest:
+                continue
+            if not self._auto_suggest_enabled(unit_name):
+                # Still unknown, or genuinely multi-unit: keep deferring.
+                continue
+            # The flag is cleared only once the report has actually been read, so
+            # a transient read failure leaves the call pending for a later retry
+            # instead of discarding it permanently.
+            report_content, error = self._read_report(incident_dict)
+            if error:
+                logger.warning("could not resume deferred suggestion for %s: %s", unit_name, error)
+                continue
+            updated = incident.with_pending_auto_suggest(False)
+            self._status_tracker.update_incident(unit_name, updated.to_dict())
+            suggestion = self._run_mode_logic(report_content, block_on_error=False)
+            if suggestion is not None:
+                self._store_suggestion(unit_name, updated.to_dict(), suggestion)
+            elif self._last_ai_error:
+                self._status_tracker.set_ai_error(unit_name, self._last_ai_error)
 
     def _process_unit(self, unit_name: str, status: str, since_iso: str, message: str = "") -> StatusBase:
         """Drive the incident lifecycle for a single observed unit.
@@ -720,6 +828,13 @@ class CoreMixin(ActionsMixin):
             return BlockedStatus(f"report failed for {unit_name}: {str(e)[:60]}")
 
         incident = incident.with_report(os.path.basename(report_path))
+        # In a multi-unit application the automatic call is owned by the leader's
+        # aggregate entry (Decision 8). If a peer has not published yet,
+        # membership is unknown: record the intent and let a later cycle resume
+        # it, rather than calling here and duplicating once the peer publishes.
+        auto_suggest = self._auto_suggest_enabled(unit_name)
+        if not auto_suggest:
+            incident = incident.with_pending_auto_suggest(True)
         self._log_event(
             logging.INFO,
             "incident-opened",
@@ -746,12 +861,13 @@ class CoreMixin(ActionsMixin):
         self._audit_report(ts, unit_name, incident.id, context, report_path, reason="open")
 
         # Suggest: the provider reads the stored report, never the live context.
-        with open(report_path) as f:
-            report_content = f.read()
+        if auto_suggest:
+            with open(report_path) as f:
+                report_content = f.read()
 
-        suggestion = self._run_mode_logic(report_content, block_on_error=False)
-        if suggestion is not None:
-            self._store_suggestion(unit_name, incident.to_dict(), suggestion)
-        elif self._last_ai_error:
-            self._status_tracker.set_ai_error(unit_name, self._last_ai_error)
+            suggestion = self._run_mode_logic(report_content, block_on_error=False)
+            if suggestion is not None:
+                self._store_suggestion(unit_name, incident.to_dict(), suggestion)
+            elif self._last_ai_error:
+                self._status_tracker.set_ai_error(unit_name, self._last_ai_error)
         return self._incident_status(unit_name, status, incident.to_dict())

@@ -193,6 +193,9 @@ class Incident:
                          plus one, so turn ids never repeat even after pruning.
         report_file:     The latest report version (a file name in report-dir),
                          or empty for the first report, ``<id>.md``.
+        pending_auto_suggest: True when this incident's automatic suggestion was
+                         deferred (a peer's membership was still unknown) and has
+                         not yet been attempted.
     """
 
     id: str
@@ -202,6 +205,7 @@ class Incident:
     turns: tuple[Turn, ...] = ()
     turn_seq: int = 0
     report_file: str = ""
+    pending_auto_suggest: bool = False
 
     @classmethod
     def open(cls, status_message: str = "") -> "Incident":
@@ -233,6 +237,10 @@ class Incident:
     def with_report(self, report_file: str) -> "Incident":
         """Return a copy whose latest report version is ``report_file``."""
         return dataclasses.replace(self, report_file=report_file)
+
+    def with_pending_auto_suggest(self, pending: bool) -> "Incident":
+        """Return a copy with the deferred automatic-call flag set or cleared."""
+        return dataclasses.replace(self, pending_auto_suggest=pending)
 
     @property
     def next_turn_id(self) -> int:
@@ -266,6 +274,8 @@ class Incident:
         d["turn_seq"] = self.turn_seq
         if self.report_file:
             d["report_file"] = self.report_file
+        if self.pending_auto_suggest:
+            d["pending_auto_suggest"] = True
         return d
 
     @classmethod
@@ -289,4 +299,5 @@ class Incident:
             turns=turns,
             turn_seq=int(turn_seq),
             report_file=d.get("report_file", ""),
+            pending_auto_suggest=bool(d.get("pending_auto_suggest", False)),
         )
