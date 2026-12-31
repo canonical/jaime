@@ -730,6 +730,18 @@ this task automates subsequent releases.
 - [ ] [test] Add fake provider for AI tests
 - [ ] [docs] De-duplicate `ARCHITECTURE.md`: trim the sections `docs/` now owns for operators (Config, Juju actions, Audit events, Modes, Workload status source, Report structure, AI usage) to a concept plus a link, keeping it the single design and roadmap source
 
+### 6.5. Cluster usage accounting
+
+`show-usage` on the leader sums cluster usage from the live aggregate entry, so
+it undercounts once a later episode overwrites that entry or the byte budget
+trims its oldest conversation turns. Per-unit usage is durable (the unit usage
+log); cluster usage needs an equivalent.
+
+- [ ] [charm] Reconstruct cluster usage from the audit log (`suggestion-generated`
+      events with `cluster`) or a leader-local cluster usage log, so `show-usage`
+      totals survive entry overwrite and trimming; cover both in tests. See
+      `specs/261030-feature-clustered-operation/design.md` Decisions 9 and 10
+
 ## 7. Phase 7 — Clustered operation for machine charms
 
 Today a subordinate Jaime unit runs per principal unit, so a multi-unit application produces one independent incident, one LLM call and one report per unit, with no view of the cluster.

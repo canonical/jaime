@@ -495,6 +495,15 @@ a `cluster` row from the audit log whenever its incident id is not the one
 `_aggregate_incident_records` already reports fresh, so a past episode stays
 visible once it is no longer the live one.
 
+Known limitation (accepted): `show-usage` reads cluster usage from the live
+aggregate entries, so it undercounts cluster cost once an entry is overwritten
+by a later episode or its oldest turns are pruned or trimmed to the byte budget
+(Decision 9). Per-unit usage is unaffected — it is persisted in the unit's own
+usage log. The cluster call's usage is still written to the audit log
+(`suggestion-generated` with `cluster`), but `show-usage` does not read it back.
+Reconstructing cluster usage from the audit log, or a leader-local cluster usage
+log, is tracked in `TASKS.md` 6.5.
+
 Rejected:
 
 - **Every unit renders the aggregate entry.** Duplicates the leader's view

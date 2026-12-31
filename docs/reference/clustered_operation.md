@@ -133,6 +133,10 @@ back from the audit log.
 - The shared aggregate conversation is bounded by size before it is written, so
   after a very long conversation `ask` and `list-suggestions` show only the most
   recent turns.
+- `show-usage` on the leader undercounts cluster cost once an aggregate episode
+  has been overwritten or its conversation trimmed: cluster usage is read from
+  the live shared entry, unlike per-unit usage, which is persisted to the unit's
+  usage log.
 
 ## Same-machine deduplication
 
